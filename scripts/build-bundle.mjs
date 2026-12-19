@@ -16,6 +16,7 @@ const STAGE_DIR = path.join(STAGE_ROOT, 'antigravity-qq-bot');
 
 const INCLUDE_PATHS = [
   'package.json',
+  'AGENTS.md',
   'README.md',
   'MACBOOK_DEPLOY.md',
   'config.example.json',
