@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "qq-hub": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/run-mcp.mjs"],
+      "timeoutSeconds": 60,
+      "tools": {
+        "qq_send": { "eager": true },
+        "qq_context": { "eager": true },
+        "memory_recall": { "eager": true },
+        "memory_mutate": { "eager": true },
+        "qq_sleep_hint": { "eager": true }
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-qq-bot",
+  "version": "1.0.0",
+  "description": "Antigravity-native QQ Bot with 4-tier Hermes/Letta/Graphiti cognitive memory engine and ultra-low token overhead",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node src/gateway/cli.mjs start",
+    "mcp": "node src/mcp/server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "benchmark": "node scripts/benchmark-tokens.mjs",
+    "install-plugin": "node scripts/install-plugin.mjs",
+    "init-lagrange": "node scripts/init-lagrange-macos.mjs",
+    "bundle": "node scripts/build-bundle.mjs"
+  },
+  "license": "MIT"
+}

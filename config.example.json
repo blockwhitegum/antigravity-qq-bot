@@ -1,0 +1,106 @@
+{
+  "ownerQQ": "",
+  "allow": {
+    "groups": [],
+    "private": []
+  },
+  "deny": {
+    "groups": [],
+    "private": []
+  },
+  "allowAllWhenEmpty": false,
+  "botNames": [],
+  "onebot": {
+    "transport": "auto",
+    "reverseWs": {
+      "enabled": true,
+      "host": "127.0.0.1",
+      "port": 3001,
+      "path": "/onebot/v11/ws",
+      "accessToken": ""
+    },
+    "forward": {
+      "httpUrl": "http://127.0.0.1:3000",
+      "wsUrl": "ws://127.0.0.1:3001",
+      "httpToken": "",
+      "wsToken": ""
+    },
+    "snowlumaHomeDir": "",
+    "autoDiscoverSnowLuma": true
+  },
+  "control": {
+    "host": "127.0.0.1",
+    "port": 3190
+  },
+  "runtime": {
+    "mode": "antigravity",
+    "model": "gemini-helium-high",
+    "consolidatorModel": "gemini-helium-medium",
+    "responderProfile": "qq-responder",
+    "consolidatorProfile": "qq-consolidator",
+    "fallbackWithoutProfile": true,
+    "maxEpisodeTurns": 6,
+    "episodeIdleMs": 720000,
+    "turnTimeoutMs": 120000,
+    "archiveRetiredEpisodes": true,
+    "directLlm": {
+      "provider": "openai-compatible",
+      "baseUrl": "",
+      "apiKeyEnv": "QQ_BOT_LLM_API_KEY",
+      "model": "",
+      "consolidatorModel": "",
+      "maxTokens": 1024
+    }
+  },
+  "social": {
+    "debounceNormalMs": 2800,
+    "debounceUnfinishedMs": 9500,
+    "debounceMaxWaitMs": 18000,
+    "activeWindowMs": 90000,
+    "activeReplyProbability": 0.35,
+    "ambientReplyProbability": 0.0,
+    "proactiveEnabled": false,
+    "triggers": {
+      "atMention": true,
+      "replyToBot": true,
+      "nameMention": true,
+      "question": false,
+      "poke": true,
+      "keywords": []
+    },
+    "rateLimit": {
+      "maxWakesPerHour": 12,
+      "maxSendsPerMinute": 4,
+      "maxSendsPerHour": 30,
+      "minWakeIntervalMs": 2500
+    }
+  },
+  "memory": {
+    "dbPath": "data/memory.db",
+    "workingWindowMessages": 14,
+    "workingWindowMaxChars": 2200,
+    "coreBudgets": {
+      "groupCoreChars": 1200,
+      "workingNotesChars": 500,
+      "speakerCardChars": 240,
+      "speakerCardsTotalChars": 1000,
+      "autoRecallMaxItems": 4,
+      "autoRecallMaxChars": 600
+    },
+    "consolidation": {
+      "enabled": true,
+      "useLlm": true,
+      "minNewMessages": 16,
+      "idleTriggerMs": 480000,
+      "maxBatchMessages": 40,
+      "checkIntervalMs": 60000
+    },
+    "embedding": {
+      "provider": "local-ngram",
+      "endpoint": "",
+      "apiKeyEnv": "",
+      "model": ""
+    }
+  },
+  "personaPath": "persona.md"
+}

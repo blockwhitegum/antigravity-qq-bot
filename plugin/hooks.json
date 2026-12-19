@@ -1,0 +1,17 @@
+{
+  "qq-sandbox-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/run-pre-tool-guard.mjs",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}

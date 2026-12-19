@@ -1,0 +1,1197 @@
+import crypto from 'node:crypto';
+import { openMemoryDatabase } from './schema.mjs';
+import {
+  buildFtsQuery,
+  buildSparseVector,
+  estimateTokens,
+  indexTextForFts,
+  sparseCosine,
+} from './tokenizer.mjs';
+
+export const MEMORY_KINDS = Object.freeze([
+  'fact',
+  'preference',
+  'event',
+  'relationship',
+  'impression',
+  'episode',
+  'slang',
+]);
+
+export const DEFAULT_BUDGETS = Object.freeze({
+  groupCoreChars: 1200,
+  workingNotesChars: 500,
+  speakerCardChars: 240,
+  speakerCardsTotalChars: 1000,
+  autoRecallMaxItems: 4,
+  autoRecallMaxChars: 600,
+});
+
+function clamp(v, lo, hi) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return lo;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function safeTruncate(text, maxChars) {
+  const s = String(text ?? '');
+  const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  if (s.length <= limit) return s;
+  let cut = limit;
+  const code = s.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  return s.slice(0, Math.max(0, cut));
+}
+
+function fingerprintText(scope, entityId, kind, content) {
+  const norm = String(content ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return crypto
+    .createHash('sha1')
+    .update(`${scope}|${entityId}|${kind}|${norm}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function makeId(prefix = 'mem') {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export class CognitiveMemoryEngine {
+  constructor(dbPath, { budgets = {} } = {}) {
+    this.dbPath = dbPath;
+    this.db = openMemoryDatabase(dbPath);
+    this.budgets = { ...DEFAULT_BUDGETS, ...budgets };
+  }
+
+  close() {
+    this.db?.close();
+  }
+
+  // ── Tier 0 & 2A: Raw Message Ingestion (0 LLM tokens) ─────────────────────
+
+  ingestMessage({
+    chatKey,
+    msgId = null,
+    userId,
+    senderName = '',
+    isSelf = false,
+    replyToMsgId = null,
+    content = '',
+    media = null,
+    tsMs = Date.now(),
+  }) {
+    const key = String(chatKey);
+    const uid = String(userId);
+    const name = String(senderName || '').trim();
+    const text = String(content ?? '');
+    const msgIdStr = msgId != null && String(msgId) !== '' ? String(msgId) : null;
+    const replyStr = replyToMsgId != null && String(replyToMsgId) !== '' ? String(replyToMsgId) : null;
+    const mediaJson = media ? JSON.stringify(media) : null;
+    const now = Number(tsMs) || Date.now();
+
+    // Deduplicate by (chat_key, msg_id) if msg_id exists
+    if (msgIdStr) {
+      const existing = this.db
+        .prepare(`SELECT seq FROM messages WHERE chat_key = ? AND msg_id = ? LIMIT 1`)
+        .get(key, msgIdStr);
+      if (existing) {
+        return { seq: Number(existing.seq), deduplicated: true };
+      }
+    }
+
+    const res = this.db
+      .prepare(
+        `INSERT INTO messages (chat_key, msg_id, user_id, sender_name, is_self, reply_to_msg_id, content, media_json, ts_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(key, msgIdStr, uid, name, isSelf ? 1 : 0, replyStr, text, mediaJson, now);
+
+    const seq = Number(res.lastInsertRowid);
+    const ftsTokens = indexTextForFts(text);
+    this.db
+      .prepare(
+        `INSERT INTO messages_fts (seq, chat_key, user_id, sender_name, fts_tokens)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(seq, key, uid, indexTextForFts(name) || name, ftsTokens);
+
+    // Update speaker presence & aliases without spending any tokens
+    if (!isSelf && uid && uid !== '0') {
+      this._touchMember(key, uid, name, now);
+    }
+
+    return { seq, deduplicated: false };
+  }
+
+  _touchMember(chatKey, userId, displayName, tsMs) {
+    const existing = this.db
+      .prepare(`SELECT display_name, aliases_json, msg_count FROM member_cards WHERE chat_key = ? AND user_id = ?`)
+      .get(chatKey, userId);
+
+    if (!existing) {
+      const aliases = displayName ? [displayName] : [];
+      this.db
+        .prepare(
+          `INSERT INTO member_cards (chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms)
+           VALUES (?, ?, ?, ?, '', ?, 1, ?, ?)`
+        )
+        .run(chatKey, userId, displayName, JSON.stringify(aliases), this.budgets.speakerCardChars, tsMs, tsMs);
+      return;
+    }
+
+    let aliases = [];
+    try { aliases = JSON.parse(existing.aliases_json || '[]'); } catch {}
+    if (displayName && !aliases.includes(displayName)) {
+      aliases = [displayName, ...aliases].slice(0, 6);
+    }
+    const nextName = displayName || existing.display_name || '';
+    this.db
+      .prepare(
+        `UPDATE member_cards
+         SET display_name = ?, aliases_json = ?, msg_count = msg_count + 1, last_seen_ms = ?
+         WHERE chat_key = ? AND user_id = ?`
+      )
+      .run(nextName, JSON.stringify(aliases), tsMs, chatKey, userId);
+  }
+
+  getRecentMessages(chatKey, { limit = 14, afterSeq = null, beforeSeq = null } = {}) {
+    const lim = clamp(limit, 1, 200);
+    if (afterSeq != null) {
+      return this.db
+        .prepare(
+          `SELECT * FROM messages WHERE chat_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?`
+        )
+        .all(String(chatKey), Number(afterSeq), lim)
+        .map(this._hydrateMessage);
+    }
+    if (beforeSeq != null) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM messages WHERE chat_key = ? AND seq < ? ORDER BY seq DESC LIMIT ?`
+        )
+        .all(String(chatKey), Number(beforeSeq), lim);
+      return rows.reverse().map(this._hydrateMessage);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE chat_key = ? ORDER BY seq DESC LIMIT ?`
+      )
+      .all(String(chatKey), lim);
+    return rows.reverse().map(this._hydrateMessage);
+  }
+
+  getMessageByMsgId(chatKey, msgId) {
+    const row = this.db
+      .prepare(`SELECT * FROM messages WHERE chat_key = ? AND msg_id = ? LIMIT 1`)
+      .get(String(chatKey), String(msgId));
+    return row ? this._hydrateMessage(row) : null;
+  }
+
+  getUnconsolidatedMessages(chatKey, limit = 40) {
+    return this.db
+      .prepare(
+        `SELECT * FROM messages WHERE chat_key = ? AND consolidated = 0 ORDER BY seq ASC LIMIT ?`
+      )
+      .all(String(chatKey), clamp(limit, 1, 200))
+      .map(this._hydrateMessage);
+  }
+
+  markMessagesConsolidated(chatKey, throughSeq, nowMs = Date.now()) {
+    const key = String(chatKey);
+    const seq = Number(throughSeq) || 0;
+    this.db
+      .prepare(`UPDATE messages SET consolidated = 1 WHERE chat_key = ? AND seq <= ?`)
+      .run(key, seq);
+    this.db
+      .prepare(
+        `INSERT INTO consolidation_state (chat_key, last_consolidated_seq, last_consolidated_ms, total_runs)
+         VALUES (?, ?, ?, 1)
+         ON CONFLICT(chat_key) DO UPDATE SET
+           last_consolidated_seq = MAX(last_consolidated_seq, excluded.last_consolidated_seq),
+           last_consolidated_ms = excluded.last_consolidated_ms,
+           total_runs = total_runs + 1`
+      )
+      .run(key, seq, nowMs);
+  }
+
+  listChatsNeedingConsolidation({ minNewMessages = 16, idleTriggerMs = 480_000, nowMs = Date.now() } = {}) {
+    const rows = this.db
+      .prepare(
+        `SELECT chat_key, COUNT(*) AS pending_count, MAX(ts_ms) AS latest_ts
+         FROM messages
+         WHERE consolidated = 0
+         GROUP BY chat_key`
+      )
+      .all();
+
+    return rows
+      .filter((r) => {
+        const pending = Number(r.pending_count);
+        const idleMs = nowMs - Number(r.latest_ts);
+        return pending >= minNewMessages || (pending >= 4 && idleMs >= idleTriggerMs);
+      })
+      .map((r) => ({
+        chatKey: r.chat_key,
+        pendingCount: Number(r.pending_count),
+        idleMs: Math.max(0, nowMs - Number(r.latest_ts)),
+      }));
+  }
+
+  _hydrateMessage(row) {
+    let media = null;
+    if (row.media_json) {
+      try { media = JSON.parse(row.media_json); } catch {}
+    }
+    return {
+      seq: Number(row.seq),
+      chatKey: row.chat_key,
+      msgId: row.msg_id,
+      userId: row.user_id,
+      senderName: row.sender_name,
+      isSelf: Boolean(row.is_self),
+      replyToMsgId: row.reply_to_msg_id,
+      content: row.content,
+      media,
+      tsMs: Number(row.ts_ms),
+      consolidated: Boolean(row.consolidated),
+    };
+  }
+
+  // ── Tier 1A: Hermes-Style Hard-Capped Core Blocks ─────────────────────────
+
+  getBlockBudget(blockName) {
+    if (blockName === 'group_core') return this.budgets.groupCoreChars;
+    if (blockName === 'working_notes') return this.budgets.workingNotesChars;
+    return 600;
+  }
+
+  getCoreBlock(chatKey, blockName) {
+    const key = String(chatKey);
+    const name = String(blockName);
+    const row = this.db
+      .prepare(`SELECT * FROM core_blocks WHERE chat_key = ? AND block_name = ?`)
+      .get(key, name);
+    const maxChars = row ? Number(row.max_chars) : this.getBlockBudget(name);
+    if (!row) {
+      return {
+        chatKey: key,
+        blockName: name,
+        content: '',
+        chars: 0,
+        maxChars,
+        version: 0,
+        updatedMs: 0,
+      };
+    }
+    return {
+      chatKey: row.chat_key,
+      blockName: row.block_name,
+      content: row.content,
+      chars: row.content.length,
+      maxChars,
+      version: Number(row.version),
+      updatedMs: Number(row.updated_ms),
+    };
+  }
+
+  /**
+   * Hermes-style strict cap enforcement:
+   * - By default (`forceTrim: false`), refuses writes exceeding `maxChars` so the
+   *   agent is forced to refine/prune old core memory rather than letting it bloat.
+   * - Background consolidation may pass `forceTrim: true` to keep newest lines safely.
+   */
+  setCoreBlock(chatKey, blockName, content, { mode = 'replace', forceTrim = false, nowMs = Date.now() } = {}) {
+    const key = String(chatKey);
+    const name = String(blockName);
+    const existing = this.getCoreBlock(key, name);
+    const maxChars = existing.maxChars || this.getBlockBudget(name);
+    const cleanIncoming = String(content ?? '').trim();
+
+    let nextContent = cleanIncoming;
+    if (mode === 'append' && existing.content) {
+      nextContent = `${existing.content}\n${cleanIncoming}`.trim();
+    }
+
+    if (nextContent.length > maxChars) {
+      if (!forceTrim) {
+        return {
+          ok: false,
+          code: 'BUDGET_EXCEEDED',
+          blockName: name,
+          attemptedChars: nextContent.length,
+          maxChars,
+          overflowChars: nextContent.length - maxChars,
+          message: `Core block '${name}' cap is ${maxChars} chars (got ${nextContent.length}). Prune or condense existing text before saving.`,
+        };
+      }
+      // Trim oldest lines first to preserve freshest memory
+      const lines = nextContent.split('\n').filter((l) => l.trim().length > 0);
+      while (lines.length > 1 && lines.join('\n').length > maxChars) {
+        lines.shift();
+      }
+      nextContent = safeTruncate(lines.join('\n'), maxChars);
+    }
+
+    const nextVersion = existing.version + 1;
+    this.db
+      .prepare(
+        `INSERT INTO core_blocks (chat_key, block_name, content, max_chars, updated_ms, version)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_key, block_name) DO UPDATE SET
+           content = excluded.content,
+           max_chars = excluded.max_chars,
+           updated_ms = excluded.updated_ms,
+           version = excluded.version`
+      )
+      .run(key, name, nextContent, maxChars, nowMs, nextVersion);
+
+    return {
+      ok: true,
+      chatKey: key,
+      blockName: name,
+      chars: nextContent.length,
+      maxChars,
+      version: nextVersion,
+      content: nextContent,
+    };
+  }
+
+  // ── Tier 1B: Active Speaker Profile Cards ─────────────────────────────────
+
+  upsertMemberCard(chatKey, userId, { displayName = null, cardText = '', forceTrim = false, nowMs = Date.now() } = {}) {
+    const key = String(chatKey);
+    const uid = String(userId);
+    const maxChars = this.budgets.speakerCardChars;
+    let clean = String(cardText ?? '').replace(/\s+/g, ' ').trim();
+
+    if (clean.length > maxChars) {
+      if (!forceTrim) {
+        return {
+          ok: false,
+          code: 'BUDGET_EXCEEDED',
+          userId: uid,
+          attemptedChars: clean.length,
+          maxChars,
+          message: `Speaker card for user:${uid} exceeds ${maxChars} chars (got ${clean.length}). Condense into dense tags/facts.`,
+        };
+      }
+      clean = safeTruncate(clean, maxChars);
+    }
+
+    const existing = this.db
+      .prepare(`SELECT display_name, aliases_json, msg_count, last_seen_ms FROM member_cards WHERE chat_key = ? AND user_id = ?`)
+      .get(key, uid);
+
+    const name = displayName || existing?.display_name || '';
+    let aliases = [];
+    try { aliases = JSON.parse(existing?.aliases_json || '[]'); } catch {}
+    if (name && !aliases.includes(name)) aliases = [name, ...aliases].slice(0, 6);
+
+    this.db
+      .prepare(
+        `INSERT INTO member_cards (chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_key, user_id) DO UPDATE SET
+           display_name = COALESCE(NULLIF(excluded.display_name, ''), member_cards.display_name),
+           aliases_json = excluded.aliases_json,
+           card_text = excluded.card_text,
+           max_chars = excluded.max_chars,
+           updated_ms = excluded.updated_ms`
+      )
+      .run(
+        key,
+        uid,
+        name,
+        JSON.stringify(aliases),
+        clean,
+        maxChars,
+        existing ? Number(existing.msg_count) : 0,
+        existing ? Number(existing.last_seen_ms) : nowMs,
+        nowMs
+      );
+
+    return {
+      ok: true,
+      chatKey: key,
+      userId: uid,
+      displayName: name,
+      chars: clean.length,
+      maxChars,
+      cardText: clean,
+    };
+  }
+
+  /**
+   * Selective Speaker Card Injection: fetches ONLY cards for the active speakers
+   * in the current working window, packed strictly within `speakerCardsTotalChars`.
+   */
+  getActiveSpeakerCards(chatKey, userIds = [], totalBudget = this.budgets.speakerCardsTotalChars) {
+    const unique = [...new Set(userIds.map(String).filter((u) => u && u !== '0'))];
+    if (unique.length === 0) return [];
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT user_id, display_name, card_text, msg_count, last_seen_ms
+         FROM member_cards
+         WHERE chat_key = ? AND user_id IN (${placeholders}) AND LENGTH(TRIM(card_text)) > 0
+         ORDER BY last_seen_ms DESC`
+      )
+      .all(String(chatKey), ...unique);
+
+    const out = [];
+    let used = 0;
+    for (const r of rows) {
+      const line = `${r.display_name || r.user_id}(u${r.user_id}): ${r.card_text}`;
+      if (used + line.length + 1 > totalBudget && out.length > 0) break;
+      used += line.length + 1;
+      out.push({
+        userId: r.user_id,
+        displayName: r.display_name,
+        cardText: r.card_text,
+        msgCount: Number(r.msg_count),
+      });
+    }
+    return out;
+  }
+
+  listMemberCards(chatKey, limit = 50) {
+    return this.db
+      .prepare(
+        `SELECT user_id, display_name, aliases_json, card_text, msg_count, last_seen_ms, updated_ms
+         FROM member_cards
+         WHERE chat_key = ?
+         ORDER BY last_seen_ms DESC
+         LIMIT ?`
+      )
+      .all(String(chatKey), clamp(limit, 1, 200))
+      .map((r) => ({
+        userId: r.user_id,
+        displayName: r.display_name,
+        aliases: JSON.parse(r.aliases_json || '[]'),
+        cardText: r.card_text,
+        msgCount: Number(r.msg_count),
+        lastSeenMs: Number(r.last_seen_ms),
+        updatedMs: Number(r.updated_ms),
+      }));
+  }
+
+  getCoreSnapshotHash(chatKey, activeSpeakerIds = []) {
+    const g = this.getCoreBlock(chatKey, 'group_core');
+    const w = this.getCoreBlock(chatKey, 'working_notes');
+    const cards = this.getActiveSpeakerCards(chatKey, activeSpeakerIds);
+    const payload = JSON.stringify({
+      g: g.content,
+      w: w.content,
+      c: cards.map((c) => `${c.userId}:${c.cardText}`),
+    });
+    return crypto.createHash('sha1').update(payload).digest('hex').slice(0, 16);
+  }
+
+  // ── Tier 2B: Mem0 + Graphiti Bi-Temporal Fact Store ───────────────────────
+
+  upsertFact({
+    scope,
+    entityId = '',
+    kind = 'fact',
+    content,
+    salience = 0.6,
+    confidence = 0.85,
+    evidenceSeqs = [],
+    supersedeId = null,
+    validFromMs = null,
+    nowMs = Date.now(),
+  }) {
+    const scopeStr = String(scope || 'global');
+    const entityStr = String(entityId || '').trim();
+    const kindStr = MEMORY_KINDS.includes(kind) ? kind : 'fact';
+    const text = String(content ?? '').replace(/\s+/g, ' ').trim();
+    if (!text) return { ok: false, error: 'Fact content cannot be empty' };
+
+    const sal = clamp(salience, 0.05, 1.0);
+    const conf = clamp(confidence, 0.1, 1.0);
+    const fp = fingerprintText(scopeStr, entityStr, kindStr, text);
+    const ev = Array.isArray(evidenceSeqs) ? evidenceSeqs.map(Number).filter(Number.isFinite) : [];
+
+    // 1) Exact fingerprint dedup among currently valid facts
+    const exact = this.db
+      .prepare(
+        `SELECT id, salience, confidence, evidence_seqs_json
+         FROM memories
+         WHERE scope = ? AND fingerprint = ? AND valid_until_ms IS NULL
+         LIMIT 1`
+      )
+      .get(scopeStr, fp);
+
+    if (exact && !supersedeId) {
+      const mergedEv = [...new Set([...JSON.parse(exact.evidence_seqs_json || '[]'), ...ev])].slice(-12);
+      const nextSal = Math.max(Number(exact.salience), sal);
+      const nextConf = Math.max(Number(exact.confidence), conf);
+      this.db
+        .prepare(
+          `UPDATE memories
+           SET salience = ?, confidence = ?, updated_ms = ?, last_accessed_ms = ?, evidence_seqs_json = ?
+           WHERE id = ?`
+        )
+        .run(nextSal, nextConf, nowMs, nowMs, JSON.stringify(mergedEv), exact.id);
+      return { ok: true, action: 'dedup_reinforced', id: exact.id };
+    }
+
+    // 2) Near-duplicate in-place merge (Mem0 pattern) when not explicitly superseding
+    if (!supersedeId && entityStr) {
+      const peers = this.db
+        .prepare(
+          `SELECT id, content, salience, confidence, evidence_seqs_json
+           FROM memories
+           WHERE scope = ? AND entity_id = ? AND kind = ? AND valid_until_ms IS NULL
+           ORDER BY updated_ms DESC LIMIT 25`
+        )
+        .all(scopeStr, entityStr, kindStr);
+      const incomingVec = buildSparseVector(text);
+      for (const p of peers) {
+        const sim = sparseCosine(incomingVec, buildSparseVector(p.content));
+        if (sim >= 0.84) {
+          // Keep the richer / newer phrasing in-place
+          const chosen = text.length >= p.content.length ? text : p.content;
+          const mergedEv = [...new Set([...JSON.parse(p.evidence_seqs_json || '[]'), ...ev])].slice(-12);
+          this.db
+            .prepare(
+              `UPDATE memories
+               SET content = ?, salience = ?, confidence = ?, updated_ms = ?, last_accessed_ms = ?, evidence_seqs_json = ?, fingerprint = ?
+               WHERE id = ?`
+            )
+            .run(
+              chosen,
+              Math.max(Number(p.salience), sal),
+              Math.max(Number(p.confidence), conf),
+              nowMs,
+              nowMs,
+              JSON.stringify(mergedEv),
+              fingerprintText(scopeStr, entityStr, kindStr, chosen),
+              p.id
+            );
+          this.db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(p.id);
+          this.db
+            .prepare(`INSERT INTO memories_fts (memory_id, scope, entity_id, kind, fts_tokens) VALUES (?, ?, ?, ?, ?)`)
+            .run(p.id, scopeStr, entityStr, kindStr, indexTextForFts(chosen));
+          return { ok: true, action: 'merged_in_place', id: p.id, similarity: Number(sim.toFixed(3)) };
+        }
+      }
+    }
+
+    // 3) Insert new atomic memory
+    const id = makeId('mem');
+    const vf = Number(validFromMs) || nowMs;
+    this.db
+      .prepare(
+        `INSERT INTO memories (
+           id, scope, entity_id, kind, content, salience, confidence,
+           access_count, last_accessed_ms, created_ms, updated_ms,
+           valid_from_ms, valid_until_ms, superseded_by, evidence_seqs_json, fingerprint
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, NULL, ?, ?)`
+      )
+      .run(id, scopeStr, entityStr, kindStr, text, sal, conf, nowMs, nowMs, nowMs, vf, JSON.stringify(ev), fp);
+
+    this.db
+      .prepare(
+        `INSERT INTO memories_fts (memory_id, scope, entity_id, kind, fts_tokens)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, scopeStr, entityStr, kindStr, indexTextForFts(text));
+
+    // 4) Graphiti-style bi-temporal invalidation if superseding an older fact
+    let superseded = null;
+    if (supersedeId) {
+      const upd = this.db
+        .prepare(
+          `UPDATE memories
+           SET valid_until_ms = ?, superseded_by = ?, updated_ms = ?
+           WHERE id = ? AND scope = ? AND valid_until_ms IS NULL`
+        )
+        .run(nowMs, id, nowMs, String(supersedeId), scopeStr);
+      if (upd.changes > 0) superseded = String(supersedeId);
+    }
+
+    return { ok: true, action: superseded ? 'superseded' : 'created', id, superseded };
+  }
+
+  forgetFact(scope, memoryId, nowMs = Date.now()) {
+    const upd = this.db
+      .prepare(
+        `UPDATE memories
+         SET valid_until_ms = ?, updated_ms = ?
+         WHERE id = ? AND scope = ? AND valid_until_ms IS NULL`
+      )
+      .run(nowMs, nowMs, String(memoryId), String(scope));
+    return { ok: upd.changes > 0, id: String(memoryId), invalidated: upd.changes > 0 };
+  }
+
+  listValidFacts(scope, { entityId = null, kind = null, limit = 30 } = {}) {
+    const conds = ['scope = ?', 'valid_until_ms IS NULL'];
+    const params = [String(scope)];
+    if (entityId) { conds.push('entity_id = ?'); params.push(String(entityId)); }
+    if (kind) { conds.push('kind = ?'); params.push(String(kind)); }
+    params.push(clamp(limit, 1, 200));
+    return this.db
+      .prepare(
+        `SELECT * FROM memories WHERE ${conds.join(' AND ')} ORDER BY salience DESC, updated_ms DESC LIMIT ?`
+      )
+      .all(...params)
+      .map(this._hydrateFact);
+  }
+
+  _hydrateFact(r) {
+    return {
+      id: r.id,
+      scope: r.scope,
+      entityId: r.entity_id,
+      kind: r.kind,
+      content: r.content,
+      salience: Number(r.salience),
+      confidence: Number(r.confidence),
+      accessCount: Number(r.access_count),
+      lastAccessedMs: Number(r.last_accessed_ms),
+      createdMs: Number(r.created_ms),
+      updatedMs: Number(r.updated_ms),
+      validFromMs: Number(r.valid_from_ms),
+      validUntilMs: r.valid_until_ms == null ? null : Number(r.valid_until_ms),
+      supersededBy: r.superseded_by,
+      evidenceSeqs: JSON.parse(r.evidence_seqs_json || '[]'),
+    };
+  }
+
+  // ── Hybrid Cognitive Recall (FTS5 BM25 + Sparse Cosine + Entity + Decay) ──
+
+  recall({
+    chatKey,
+    query = '',
+    userId = null,
+    kinds = null,
+    includeRawMessages = false,
+    includeHistorical = false,
+    limit = 6,
+    maxChars = 1400,
+    nowMs = Date.now(),
+  }) {
+    const scope = String(chatKey);
+    const lim = clamp(limit, 1, 20);
+    const kindSet = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : null;
+    const entityFilter = userId ? `user:${userId}` : null;
+    const ftsQuery = buildFtsQuery(query);
+    const queryVec = buildSparseVector(query);
+
+    const candidateMap = new Map();
+
+    // 1) FTS5 BM25 candidates
+    if (ftsQuery) {
+      try {
+        const ftsRows = this.db
+          .prepare(
+            `SELECT m.*, bm25(memories_fts) AS bm25_score
+             FROM memories_fts f
+             JOIN memories m ON m.id = f.memory_id
+             WHERE f.scope = ? AND memories_fts MATCH ?
+               ${includeHistorical ? '' : 'AND m.valid_until_ms IS NULL'}
+             ORDER BY bm25_score ASC
+             LIMIT 35`
+          )
+          .all(scope, ftsQuery);
+        ftsRows.forEach((r, idx) => {
+          candidateMap.set(r.id, { row: r, bm25Rank: idx + 1 });
+        });
+      } catch {
+        // Malformed FTS query falls back gracefully to scan
+      }
+    }
+
+    // 2) Entity / recent high-salience candidates (ensures recall even with indirect phrasing)
+    const fallbackRows = this.db
+      .prepare(
+        `SELECT * FROM memories
+         WHERE scope = ?
+           ${includeHistorical ? '' : 'AND valid_until_ms IS NULL'}
+           ${entityFilter ? 'AND entity_id = ?' : ''}
+         ORDER BY salience DESC, updated_ms DESC
+         LIMIT 40`
+      )
+      .all(...(entityFilter ? [scope, entityFilter] : [scope]));
+
+    for (const r of fallbackRows) {
+      if (!candidateMap.has(r.id)) {
+        candidateMap.set(r.id, { row: r, bm25Rank: null });
+      }
+    }
+
+    // 3) Score via Reciprocal Rank Fusion + Sparse Cosine + Recency + Salience + Entity Boost
+    const scored = [];
+    for (const { row, bm25Rank } of candidateMap.values()) {
+      if (kindSet && !kindSet.has(row.kind)) continue;
+      const semSim = query ? sparseCosine(queryVec, buildSparseVector(row.content)) : 0;
+      const ageDays = Math.max(0, (nowMs - Number(row.updated_ms)) / 86_400_000);
+      const recency = Math.exp(-ageDays / 30);
+      const salience = Number(row.salience);
+      const accessBoost = Math.min(0.12, Math.log1p(Number(row.access_count)) * 0.03);
+      const entityBoost = entityFilter && row.entity_id === entityFilter ? 0.22 : 0;
+      const rrfBm25 = bm25Rank ? 1 / (20 + bm25Rank) : 0; // normalized ~0.047 max
+      const lexicalNorm = bm25Rank ? Math.min(1, rrfBm25 * 22) : 0;
+      const historicalPenalty = row.valid_until_ms != null ? -0.18 : 0;
+
+      // Combined relevance score
+      const score = query
+        ? lexicalNorm * 0.36 + semSim * 0.34 + salience * 0.16 + recency * 0.10 + accessBoost + entityBoost + historicalPenalty
+        : salience * 0.45 + recency * 0.35 + accessBoost + entityBoost + historicalPenalty;
+
+      scored.push({
+        fact: this._hydrateFact(row),
+        score: Number(score.toFixed(4)),
+        lexical: Number(lexicalNorm.toFixed(3)),
+        semantic: Number(semSim.toFixed(3)),
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+
+    // Budgeted packing + spaced-repetition reinforcement
+    const facts = [];
+    let usedChars = 0;
+    const reinforceStmt = this.db.prepare(
+      `UPDATE memories SET access_count = access_count + 1, last_accessed_ms = ? WHERE id = ?`
+    );
+
+    for (const item of scored) {
+      if (facts.length >= lim) break;
+      const lineLen = item.fact.content.length + 32;
+      if (usedChars + lineLen > maxChars && facts.length > 0) break;
+      usedChars += lineLen;
+      reinforceStmt.run(nowMs, item.fact.id);
+      facts.push({
+        id: item.fact.id,
+        entity: item.fact.entityId || undefined,
+        kind: item.fact.kind,
+        content: item.fact.content,
+        salience: item.fact.salience,
+        score: item.score,
+        historical: item.fact.validUntilMs != null ? true : undefined,
+        supersededBy: item.fact.supersededBy || undefined,
+      });
+    }
+
+    // Optional Tier 2A: Verbatim raw message search (Hermes session_search equivalent)
+    let rawMessages = [];
+    if (includeRawMessages && ftsQuery) {
+      try {
+        const msgRows = this.db
+          .prepare(
+            `SELECT m.seq, m.msg_id, m.user_id, m.sender_name, m.content, m.ts_ms
+             FROM messages_fts f
+             JOIN messages m ON m.seq = f.seq
+             WHERE f.chat_key = ? AND messages_fts MATCH ?
+               ${userId ? 'AND f.user_id = ?' : ''}
+             ORDER BY bm25(messages_fts) ASC, m.ts_ms DESC
+             LIMIT ?`
+          )
+          .all(...(userId ? [scope, ftsQuery, String(userId), Math.min(8, lim)] : [scope, ftsQuery, Math.min(8, lim)]));
+
+        rawMessages = msgRows.map((m) => ({
+          seq: Number(m.seq),
+          msgId: m.msg_id,
+          userId: m.user_id,
+          sender: m.sender_name,
+          content: safeTruncate(m.content, 160),
+          tsMs: Number(m.ts_ms),
+        }));
+      } catch {}
+    }
+
+    return { chatKey: scope, query, facts, rawMessages };
+  }
+
+  /**
+   * Zero-LLM selective pre-recall run by the Gateway before waking the model.
+   * Only returns high-confidence matches to eliminate unnecessary tool round-trips.
+   */
+  autoRecallForWindow(chatKey, recentMessages = [], { nowMs = Date.now() } = {}) {
+    const tail = recentMessages.filter((m) => !m.isSelf).slice(-3);
+    if (tail.length === 0) return [];
+    const queryText = tail.map((m) => m.content).join(' ').trim();
+    if (queryText.length < 2) return [];
+    const latestSpeaker = tail[tail.length - 1]?.userId || null;
+    const res = this.recall({
+      chatKey,
+      query: queryText,
+      userId: latestSpeaker,
+      limit: this.budgets.autoRecallMaxItems,
+      maxChars: this.budgets.autoRecallMaxChars,
+      nowMs,
+    });
+    // Strict threshold so irrelevant noise never pollutes the prompt
+    return res.facts.filter((f) => f.score >= 0.34);
+  }
+
+  // ── Slang / Procedural Shorthand Memory ───────────────────────────────────
+
+  upsertSlang(chatKey, term, meaning, { usageHint = '', confidence = 0.7, nowMs = Date.now() } = {}) {
+    const cleanTerm = String(term ?? '').trim();
+    const cleanMeaning = String(meaning ?? '').trim();
+    if (!cleanTerm || !cleanMeaning) return { ok: false, error: 'term and meaning required' };
+    const id = makeId('slg');
+    this.db
+      .prepare(
+        `INSERT INTO slang (id, chat_key, term, meaning, usage_hint, confidence, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_key, term) DO UPDATE SET
+           meaning = excluded.meaning,
+           usage_hint = excluded.usage_hint,
+           confidence = MAX(slang.confidence, excluded.confidence),
+           updated_ms = excluded.updated_ms`
+      )
+      .run(id, String(chatKey), cleanTerm, cleanMeaning, String(usageHint ?? ''), clamp(confidence, 0.1, 1.0), nowMs);
+    return { ok: true, term: cleanTerm, meaning: cleanMeaning };
+  }
+
+  matchSlangInText(chatKey, text, limit = 4) {
+    const rows = this.db
+      .prepare(`SELECT term, meaning, usage_hint FROM slang WHERE chat_key = ? ORDER BY confidence DESC LIMIT 60`)
+      .all(String(chatKey));
+    const lower = String(text ?? '').toLowerCase();
+    return rows
+      .filter((r) => lower.includes(String(r.term).toLowerCase()))
+      .slice(0, limit);
+  }
+
+  listSlang(chatKey, limit = 100) {
+    return this.db
+      .prepare(`SELECT id, term, meaning, usage_hint, confidence, updated_ms FROM slang WHERE chat_key = ? ORDER BY updated_ms DESC LIMIT ?`)
+      .all(String(chatKey), clamp(limit, 1, 200));
+  }
+
+  deleteSlang(chatKey, term) {
+    const r = this.db
+      .prepare(`DELETE FROM slang WHERE chat_key = ? AND term = ?`)
+      .run(String(chatKey), String(term));
+    return { ok: r.changes > 0 };
+  }
+
+  listMemories({ scope, includeHistorical = true, kind = null, limit = 80 } = {}) {
+    const conds = ['scope = ?'];
+    const params = [String(scope)];
+    if (!includeHistorical) conds.push('valid_until_ms IS NULL');
+    if (kind) { conds.push('kind = ?'); params.push(String(kind)); }
+    params.push(clamp(limit, 1, 300));
+    return this.db
+      .prepare(`SELECT * FROM memories WHERE ${conds.join(' AND ')} ORDER BY valid_until_ms IS NOT NULL ASC, updated_ms DESC LIMIT ?`)
+      .all(...params)
+      .map(this._hydrateFact);
+  }
+
+  listKnownChats() {
+    const rows = this.db
+      .prepare(
+        `SELECT chat_key FROM messages
+         UNION SELECT scope AS chat_key FROM memories
+         UNION SELECT chat_key FROM core_blocks
+         UNION SELECT chat_key FROM turn_traces`
+      )
+      .all();
+    return rows.map((r) => String(r.chat_key)).filter((k) => /^(group|private):\d+$/.test(k)).sort();
+  }
+
+  // ── Full Turn Traces (Context + Thinking Process + Tool Calls) ────────────
+
+  saveTurnTrace({
+    id = makeId('tr'),
+    chatKey,
+    episodeId = null,
+    conversationId = null,
+    kind = 'reply',
+    turnIndex = 1,
+    reusedEpisode = false,
+    model = '',
+    triggerSummary = '',
+    promptSent = '',
+    promptSections = [],
+    thinking = [],
+    toolCalls = [],
+    sentMessages = [],
+    actualInputTokens = null,
+    actualCacheReadTokens = null,
+    actualOutputTokens = null,
+    estPromptTokens = 0,
+    estCachedTokens = 0,
+    latencyMs = 0,
+    tsMs = Date.now(),
+  }) {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO turn_traces (
+           id, chat_key, episode_id, conversation_id, kind, turn_index, reused_episode,
+           model, trigger_summary, prompt_sent, prompt_sections_json, thinking_json,
+           tool_calls_json, sent_messages_json, actual_input_tokens, actual_cache_read_tokens,
+           actual_output_tokens, est_prompt_tokens, est_cached_tokens, latency_ms, ts_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(id),
+        String(chatKey),
+        episodeId ? String(episodeId) : null,
+        conversationId ? String(conversationId) : null,
+        String(kind),
+        Number(turnIndex) || 1,
+        reusedEpisode ? 1 : 0,
+        String(model || ''),
+        String(triggerSummary || ''),
+        String(promptSent || ''),
+        JSON.stringify(promptSections || []),
+        JSON.stringify(thinking || []),
+        JSON.stringify(toolCalls || []),
+        JSON.stringify(sentMessages || []),
+        actualInputTokens == null ? null : Number(actualInputTokens),
+        actualCacheReadTokens == null ? null : Number(actualCacheReadTokens),
+        actualOutputTokens == null ? null : Number(actualOutputTokens),
+        Number(estPromptTokens) || 0,
+        Number(estCachedTokens) || 0,
+        Number(latencyMs) || 0,
+        Number(tsMs) || Date.now()
+      );
+    return id;
+  }
+
+  listTurnTraces({ chatKey = null, kind = null, limit = 40 } = {}) {
+    const conds = [];
+    const params = [];
+    if (chatKey) { conds.push('chat_key = ?'); params.push(String(chatKey)); }
+    if (kind) { conds.push('kind = ?'); params.push(String(kind)); }
+    const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    params.push(clamp(limit, 1, 200));
+    return this.db
+      .prepare(
+        `SELECT id, chat_key, episode_id, conversation_id, kind, turn_index, reused_episode,
+                model, trigger_summary, thinking_json, tool_calls_json, sent_messages_json,
+                actual_input_tokens, actual_cache_read_tokens, actual_output_tokens,
+                est_prompt_tokens, est_cached_tokens, latency_ms, ts_ms
+         FROM turn_traces ${where}
+         ORDER BY ts_ms DESC
+         LIMIT ?`
+      )
+      .all(...params)
+      .map((r) => {
+        const thinking = JSON.parse(r.thinking_json || '[]');
+        const toolCalls = JSON.parse(r.tool_calls_json || '[]');
+        const sentMessages = JSON.parse(r.sent_messages_json || '[]');
+        return {
+          id: r.id,
+          chatKey: r.chat_key,
+          episodeId: r.episode_id,
+          conversationId: r.conversation_id,
+          kind: r.kind,
+          turnIndex: Number(r.turn_index),
+          reusedEpisode: Boolean(r.reused_episode),
+          model: r.model,
+          triggerSummary: r.trigger_summary,
+          thinkingCount: thinking.length,
+          toolCallCount: toolCalls.length,
+          sentMessages,
+          actualInputTokens: r.actual_input_tokens == null ? null : Number(r.actual_input_tokens),
+          actualCacheReadTokens: r.actual_cache_read_tokens == null ? null : Number(r.actual_cache_read_tokens),
+          actualOutputTokens: r.actual_output_tokens == null ? null : Number(r.actual_output_tokens),
+          estPromptTokens: Number(r.est_prompt_tokens),
+          estCachedTokens: Number(r.est_cached_tokens),
+          latencyMs: Number(r.latency_ms),
+          tsMs: Number(r.ts_ms),
+        };
+      });
+  }
+
+  getTurnTrace(id) {
+    const r = this.db.prepare(`SELECT * FROM turn_traces WHERE id = ? LIMIT 1`).get(String(id));
+    if (!r) return null;
+    return {
+      id: r.id,
+      chatKey: r.chat_key,
+      episodeId: r.episode_id,
+      conversationId: r.conversation_id,
+      kind: r.kind,
+      turnIndex: Number(r.turn_index),
+      reusedEpisode: Boolean(r.reused_episode),
+      model: r.model,
+      triggerSummary: r.trigger_summary,
+      promptSent: r.prompt_sent,
+      promptSections: JSON.parse(r.prompt_sections_json || '[]'),
+      thinking: JSON.parse(r.thinking_json || '[]'),
+      toolCalls: JSON.parse(r.tool_calls_json || '[]'),
+      sentMessages: JSON.parse(r.sent_messages_json || '[]'),
+      actualInputTokens: r.actual_input_tokens == null ? null : Number(r.actual_input_tokens),
+      actualCacheReadTokens: r.actual_cache_read_tokens == null ? null : Number(r.actual_cache_read_tokens),
+      actualOutputTokens: r.actual_output_tokens == null ? null : Number(r.actual_output_tokens),
+      estPromptTokens: Number(r.est_prompt_tokens),
+      estCachedTokens: Number(r.est_cached_tokens),
+      latencyMs: Number(r.latency_ms),
+      tsMs: Number(r.ts_ms),
+    };
+  }
+
+  // ── Bounded Episode Tracking & Token Telemetry ────────────────────────────
+
+  getActiveEpisode(chatKey) {
+    const row = this.db
+      .prepare(`SELECT * FROM episodes WHERE chat_key = ? AND status = 'active' ORDER BY last_active_ms DESC LIMIT 1`)
+      .get(String(chatKey));
+    return row ? this._hydrateEpisode(row) : null;
+  }
+
+  isManagedConversation(conversationId) {
+    if (!conversationId) return false;
+    const row = this.db
+      .prepare(`SELECT id, chat_key, status FROM episodes WHERE conversation_id = ? LIMIT 1`)
+      .get(String(conversationId));
+    return row ? { managed: true, episodeId: row.id, chatKey: row.chat_key, status: row.status } : { managed: false };
+  }
+
+  createEpisode({ chatKey, conversationId, frozenCoreHash = '', promptTokensEst = 0, nowMs = Date.now() }) {
+    const id = makeId('ep');
+    this.db
+      .prepare(
+        `INSERT INTO episodes (id, chat_key, conversation_id, status, turn_count, frozen_core_hash, prompt_tokens_est, created_ms, last_active_ms)
+         VALUES (?, ?, ?, 'active', 1, ?, ?, ?, ?)`
+      )
+      .run(id, String(chatKey), String(conversationId), String(frozenCoreHash), Number(promptTokensEst) || 0, nowMs, nowMs);
+    return this.getActiveEpisode(chatKey);
+  }
+
+  bumpEpisodeTurn(episodeId, { deltaTokensEst = 0, nowMs = Date.now() } = {}) {
+    this.db
+      .prepare(
+        `UPDATE episodes
+         SET turn_count = turn_count + 1,
+             prompt_tokens_est = prompt_tokens_est + ?,
+             last_active_ms = ?
+         WHERE id = ?`
+      )
+      .run(Number(deltaTokensEst) || 0, nowMs, String(episodeId));
+  }
+
+  retireEpisode(episodeId, { status = 'retired', nowMs = Date.now() } = {}) {
+    this.db
+      .prepare(`UPDATE episodes SET status = ?, retired_ms = ? WHERE id = ?`)
+      .run(status, nowMs, String(episodeId));
+  }
+
+  _hydrateEpisode(r) {
+    return {
+      id: r.id,
+      chatKey: r.chat_key,
+      conversationId: r.conversation_id,
+      status: r.status,
+      turnCount: Number(r.turn_count),
+      frozenCoreHash: r.frozen_core_hash,
+      promptTokensEst: Number(r.prompt_tokens_est),
+      createdMs: Number(r.created_ms),
+      lastActiveMs: Number(r.last_active_ms),
+      retiredMs: r.retired_ms == null ? null : Number(r.retired_ms),
+    };
+  }
+
+  recordTelemetry({
+    chatKey,
+    kind = 'reply',
+    episodeId = null,
+    turnIndex = 1,
+    model = '',
+    promptTokensEst = 0,
+    deltaTokensEst = 0,
+    cachedPrefixTokensEst = 0,
+    toolSchemaTokensEst = 0,
+    replyChars = 0,
+    latencyMs = 0,
+    tsMs = Date.now(),
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO token_telemetry (
+           chat_key, kind, episode_id, turn_index, model,
+           prompt_tokens_est, delta_tokens_est, cached_prefix_tokens_est,
+           tool_schema_tokens_est, reply_chars, latency_ms, ts_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(chatKey),
+        String(kind),
+        episodeId ? String(episodeId) : null,
+        Number(turnIndex) || 0,
+        String(model || ''),
+        Number(promptTokensEst) || 0,
+        Number(deltaTokensEst) || 0,
+        Number(cachedPrefixTokensEst) || 0,
+        Number(toolSchemaTokensEst) || 0,
+        Number(replyChars) || 0,
+        Number(latencyMs) || 0,
+        Number(tsMs) || Date.now()
+      );
+  }
+
+  getStats(chatKey = null) {
+    const whereChat = chatKey ? 'WHERE chat_key = ?' : '';
+    const whereScope = chatKey ? 'WHERE scope = ?' : '';
+    const args = chatKey ? [String(chatKey)] : [];
+
+    const msgs = this.db
+      .prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN consolidated = 0 THEN 1 ELSE 0 END) AS unconsolidated FROM messages ${whereChat}`)
+      .get(...args);
+    const mems = this.db
+      .prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN valid_until_ms IS NULL THEN 1 ELSE 0 END) AS valid_count, SUM(CASE WHEN valid_until_ms IS NOT NULL THEN 1 ELSE 0 END) AS historical_count FROM memories ${whereScope}`)
+      .get(...args);
+    const members = this.db
+      .prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN LENGTH(TRIM(card_text)) > 0 THEN 1 ELSE 0 END) AS profiled FROM member_cards ${whereChat}`)
+      .get(...args);
+    const telem = this.db
+      .prepare(
+        `SELECT COUNT(*) AS turns,
+                COALESCE(SUM(prompt_tokens_est), 0) AS total_prompt_tokens,
+                COALESCE(SUM(delta_tokens_est), 0) AS total_delta_tokens,
+                COALESCE(SUM(cached_prefix_tokens_est), 0) AS total_cached_tokens,
+                COALESCE(AVG(prompt_tokens_est), 0) AS avg_prompt_tokens
+         FROM token_telemetry ${whereChat}`
+      )
+      .get(...args);
+
+    const coreBlocks = chatKey
+      ? {
+          group_core: this.getCoreBlock(chatKey, 'group_core'),
+          working_notes: this.getCoreBlock(chatKey, 'working_notes'),
+        }
+      : undefined;
+
+    return {
+      chatKey: chatKey || 'ALL',
+      messages: {
+        total: Number(msgs.total || 0),
+        unconsolidated: Number(msgs.unconsolidated || 0),
+      },
+      memories: {
+        total: Number(mems.total || 0),
+        valid: Number(mems.valid_count || 0),
+        historical: Number(mems.historical_count || 0),
+      },
+      members: {
+        seen: Number(members.total || 0),
+        profiled: Number(members.profiled || 0),
+      },
+      telemetry: {
+        turns: Number(telem.turns || 0),
+        totalPromptTokensEst: Number(telem.total_prompt_tokens || 0),
+        totalDeltaTokensEst: Number(telem.total_delta_tokens || 0),
+        totalCachedTokensEst: Number(telem.total_cached_tokens || 0),
+        avgPromptTokensEst: Math.round(Number(telem.avg_prompt_tokens || 0)),
+      },
+      coreBlocks,
+    };
+  }
+
+  estimateCoreTokens(chatKey, activeSpeakerIds = []) {
+    const g = this.getCoreBlock(chatKey, 'group_core').content;
+    const w = this.getCoreBlock(chatKey, 'working_notes').content;
+    const cards = this.getActiveSpeakerCards(chatKey, activeSpeakerIds)
+      .map((c) => `${c.displayName}(u${c.userId}): ${c.cardText}`)
+      .join('\n');
+    return estimateTokens(`${g}\n${w}\n${cards}`);
+  }
+}

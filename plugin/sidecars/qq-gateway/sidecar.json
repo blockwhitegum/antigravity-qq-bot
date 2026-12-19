@@ -1,0 +1,61 @@
+{
+  "display_name": "QQ Social Gateway",
+  "description": "Cross-platform OneBot v11 Gateway (Reverse WS for native macOS Lagrange.OneBot + Forward WS/HTTP for SnowLuma), 4-tier SQLite memory engine, Gemini Helium bounded episode scheduler, and WebUI Console.",
+  "command": "node",
+  "args": ["run-gateway.mjs"],
+  "restart_policy": "always",
+  "env": {
+    "QQ_BOT_ONEBOT_TRANSPORT": "${ONEBOT_TRANSPORT}",
+    "QQ_BOT_ALLOW_GROUPS": "${ALLOW_GROUPS}",
+    "QQ_BOT_OWNER_QQ": "${OWNER_QQ}",
+    "QQ_BOT_MODEL": "${CHAT_MODEL}",
+    "QQ_BOT_CONSOLIDATOR_MODEL": "${CONSOLIDATOR_MODEL}"
+  },
+  "arguments": [
+    {
+      "key": "ONEBOT_TRANSPORT",
+      "description": "OneBot v11 transport: reverse-ws (recommended on macOS with native Lagrange.OneBot), forward-ws (SnowLuma/NapCat), or auto.",
+      "string_arg": {
+        "default_value": "auto",
+        "placeholder": "reverse-ws | forward-ws | auto"
+      }
+    },
+    {
+      "key": "ALLOW_GROUPS",
+      "description": "Comma-separated QQ group IDs allowed to interact with the bot (empty denies all groups).",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "e.g. 123456789"
+      }
+    },
+    {
+      "key": "OWNER_QQ",
+      "description": "Admin QQ number.",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "e.g. 987654321"
+      }
+    },
+    {
+      "key": "CHAT_MODEL",
+      "description": "Antigravity model for QQ chat replies (recommended: gemini-helium-high for low hallucination).",
+      "string_arg": {
+        "default_value": "gemini-helium-high",
+        "placeholder": "gemini-helium-high"
+      }
+    },
+    {
+      "key": "CONSOLIDATOR_MODEL",
+      "description": "Antigravity model for sleep-time memory consolidation (recommended: gemini-helium-medium).",
+      "string_arg": {
+        "default_value": "gemini-helium-medium",
+        "placeholder": "gemini-helium-medium"
+      }
+    }
+  ],
+  "agent_permissions": {
+    "access_grants": [
+      "mcp(qq-agent_qq-hub/*)"
+    ]
+  }
+}

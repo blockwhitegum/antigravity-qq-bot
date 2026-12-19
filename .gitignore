@@ -1,0 +1,15 @@
+# Runtime secrets, personal configs & local SQLite databases (NEVER commit!)
+config.json
+data/
+dist/
+lagrange/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db

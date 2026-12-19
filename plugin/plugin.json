@@ -1,0 +1,12 @@
+{
+  "name": "qq-agent",
+  "displayName": "QQ Agent (Memory-First)",
+  "version": "1.0.0",
+  "description": "Antigravity-native QQ group bot with a 4-tier Hermes/Letta/Graphiti SQLite cognitive memory engine, zero-token social gateway sidecar, and 5 eager lean MCP tools.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check QQ Agent status, SnowLuma connection, and token efficiency stats",
+    "Search QQ group memory for recent topics or member impressions",
+    "Update persona.md or run sleep-time memory consolidation"
+  ]
+}
