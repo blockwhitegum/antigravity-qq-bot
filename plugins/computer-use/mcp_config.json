@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "cua": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/cua-mcp.mjs"
+      ],
+      "timeoutSeconds": 60,
+      "tools": {
+        "cua_status": { "eager": false },
+        "cua_list_windows": { "eager": false },
+        "cua_ax_tree": { "eager": false },
+        "cua_screenshot": { "eager": false },
+        "cua_act": { "eager": false },
+        "cua_mouse": { "eager": false },
+        "cua_keyboard": { "eager": false },
+        "cua_app": { "eager": false }
+      }
+    }
+  }
+}

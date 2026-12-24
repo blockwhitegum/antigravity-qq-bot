@@ -1,0 +1,12 @@
+{
+  "name": "computer-use",
+  "displayName": "macOS Computer Use (Accessibility)",
+  "version": "1.0.0",
+  "description": "Native macOS Accessibility-first (AXUIElement + ScreenCaptureKit + CGEvent) desktop automation with physical Esc kill-switch, secure-field redaction, and a dedicated computer-use subagent.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check macOS Accessibility and Screen Recording permissions for Computer Use",
+    "Inspect the frontmost macOS window accessibility tree and take a screenshot",
+    "Open Calculator and compute 123 * 456 using Accessibility UI controls"
+  ]
+}
