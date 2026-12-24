@@ -31,6 +31,11 @@ export const DEFAULT_CONFIG = Object.freeze({
     },
     snowlumaHomeDir: '',
     autoDiscoverSnowLuma: true,
+    nativeNtqq: {
+      enabled: true,
+      controlHost: '127.0.0.1',
+      controlPort: 3191,
+    },
   },
   // Legacy snowluma block preserved for backward compatibility
   snowluma: {
@@ -48,14 +53,20 @@ export const DEFAULT_CONFIG = Object.freeze({
   },
   runtime: {
     mode: 'antigravity',
-    model: 'gemini-helium-high',
+    model: 'gemini-helium-low',
+    modelPinned: false,
     consolidatorModel: 'gemini-helium-medium',
+    allowWebSearch: true,
+    allowBrowser: true,
+    allowComputerUse: false,
+    computerUseAllowOwnerGroupAt: true,
+    keepDisplayAwake: false,
     responderProfile: 'qq-responder',
     consolidatorProfile: 'qq-consolidator',
     fallbackWithoutProfile: true,
     maxEpisodeTurns: 6,
-    episodeIdleMs: 12 * 60 * 1000,
-    turnTimeoutMs: 120_000,
+    episodeIdleMs: 270_000,
+    turnTimeoutMs: 180_000,
     archiveRetiredEpisodes: true,
     directLlm: {
       provider: 'openai-compatible',
@@ -67,26 +78,33 @@ export const DEFAULT_CONFIG = Object.freeze({
     },
   },
   social: {
-    debounceNormalMs: 2800,
-    debounceUnfinishedMs: 9500,
+    personaDrivenEngagement: true,
+    debounceNormalMs: 1400,
+    debouncePrivateMs: null,
+    debounceShortMs: null,
+    debounceUnfinishedMs: 5500,
     debounceMaxWaitMs: 18000,
-    activeWindowMs: 90_000,
-    activeReplyProbability: 0.35,
-    ambientReplyProbability: 0.0,
-    proactiveEnabled: false,
+    activeWindowMs: 300_000,
+    activeReplyProbability: 0.85,
+    ambientReplyProbability: 0.38,
+    proactiveEnabled: true,
+    proactiveIdleMinutes: 45,
+    proactiveCooldownMinutes: 90,
+    proactiveMaxPerDay: 4,
+    proactiveQuietHours: [1, 8],
     triggers: {
       atMention: true,
       replyToBot: true,
       nameMention: true,
-      question: false,
+      question: true,
       poke: true,
       keywords: [],
     },
     rateLimit: {
-      maxWakesPerHour: 12,
-      maxSendsPerMinute: 4,
-      maxSendsPerHour: 30,
-      minWakeIntervalMs: 2500,
+      maxWakesPerHour: 60,
+      maxSendsPerMinute: 8,
+      maxSendsPerHour: 120,
+      minWakeIntervalMs: 2000,
     },
   },
   memory: {
@@ -226,7 +244,9 @@ export function loadConfig(explicitPath = null) {
   if (process.env.QQ_BOT_ONEBOT_TOKEN) {
     merged.onebot.reverseWs.accessToken = process.env.QQ_BOT_ONEBOT_TOKEN.trim();
   }
-  if (process.env.QQ_BOT_MODEL) merged.runtime.model = process.env.QQ_BOT_MODEL.trim();
+  if (process.env.QQ_BOT_MODEL && merged.runtime.modelPinned !== true) {
+    merged.runtime.model = process.env.QQ_BOT_MODEL.trim();
+  }
   if (process.env.QQ_BOT_CONSOLIDATOR_MODEL) merged.runtime.consolidatorModel = process.env.QQ_BOT_CONSOLIDATOR_MODEL.trim();
   if (process.env.QQ_BOT_CONTROL_PORT) merged.control.port = Number(process.env.QQ_BOT_CONTROL_PORT) || merged.control.port;
   if (process.env.QQ_BOT_RUNTIME_MODE) merged.runtime.mode = process.env.QQ_BOT_RUNTIME_MODE.trim();
@@ -265,7 +285,11 @@ export function loadConfig(explicitPath = null) {
 export function saveUserConfigPatch(config, patch) {
   const configPath = config._meta.configPath;
   const currentDisk = readJsonSafe(configPath, {});
-  const nextDisk = deepMerge(isPlainObject(currentDisk) ? currentDisk : {}, patch);
+  const cleanPatch = isPlainObject(patch) ? structuredClone(patch) : {};
+  if (cleanPatch?.runtime?.model !== undefined && cleanPatch.runtime.modelPinned === undefined) {
+    cleanPatch.runtime.modelPinned = true;
+  }
+  const nextDisk = deepMerge(isPlainObject(currentDisk) ? currentDisk : {}, cleanPatch);
   delete nextDisk._meta;
   atomicWriteJson(configPath, nextDisk);
   return loadConfig(configPath);

@@ -1,4 +1,8 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   listPersonaBackups,
   loadPersonaRaw,
@@ -106,6 +110,70 @@ export class ControlApiServer {
           return sendJson(res, 200, this.gateway.getStatusSnapshot(chatKey));
         }
 
+        // Proxy Native macOS Headless NTQQ Engine Daemon (auto-starts if unreachable)
+        if (url.pathname.startsWith('/api/ntqq/')) {
+          const ntqqCfg = this.gateway.config.onebot?.nativeNtqq || {};
+          const ntqqBase = `http://${ntqqCfg.controlHost || '127.0.0.1'}:${Number(ntqqCfg.controlPort) || 3191}`;
+          const targetUrl = `${ntqqBase}${url.pathname}${url.search}`;
+          const bodyStr = req.method === 'POST' ? await readBody(req) : undefined;
+
+          const callDaemon = async () => fetch(targetUrl, {
+            method: req.method,
+            headers: {
+              'x-qq-control-token': this.token,
+              ...(bodyStr ? { 'content-type': 'application/json' } : {}),
+            },
+            body: bodyStr,
+            signal: AbortSignal.timeout(30_000),
+          });
+
+          let proxyRes;
+          try {
+            proxyRes = await callDaemon();
+          } catch {
+            if (process.platform === 'darwin') {
+              const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'qq', 'native-ntqq', 'daemon.mjs');
+              if (fs.existsSync(daemonScript)) {
+                const nodeBin = fs.existsSync('/opt/homebrew/bin/node') ? '/opt/homebrew/bin/node' : process.execPath;
+                const child = spawn(nodeBin, [daemonScript], {
+                  detached: true,
+                  stdio: 'ignore',
+                  env: { ...process.env, QQ_BOT_CONFIG: this.gateway.config._meta.configPath },
+                });
+                child.unref();
+                for (let i = 0; i < 12; i += 1) {
+                  await new Promise((r) => setTimeout(r, 250));
+                  try {
+                    proxyRes = await callDaemon();
+                    break;
+                  } catch {}
+                }
+              }
+            }
+          }
+
+          if (!proxyRes) {
+            return sendJson(res, 503, { ok: false, error: 'Native NTQQ Daemon 未响应（127.0.0.1:3191）' });
+          }
+
+          const ct = proxyRes.headers.get('content-type') || 'application/json; charset=utf-8';
+          res.writeHead(proxyRes.status, { 'content-type': ct, 'cache-control': 'no-store' });
+          if (ct.includes('text/event-stream') && proxyRes.body) {
+            const reader = proxyRes.body.getReader();
+            req.on('close', () => { try { reader.cancel(); } catch {} });
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              res.write(Buffer.from(value));
+            }
+            res.end();
+            return;
+          }
+          const respBuf = Buffer.from(await proxyRes.arrayBuffer());
+          res.end(respBuf);
+          return;
+        }
+
         // Turn traces (Thinking Process + Exact Prompt Context + Tool Calls)
         if (req.method === 'GET' && url.pathname === '/api/traces') {
           const chatKey = url.searchParams.get('chatKey') || null;
@@ -137,6 +205,8 @@ export class ControlApiServer {
             facts: this.gateway.memory.listMemories({ scope: chatKey, includeHistorical, limit: 120 }),
             members: this.gateway.memory.listMemberCards(chatKey, 80),
             slang: this.gateway.memory.listSlang(chatKey, 80),
+            affinities: this.gateway.memory.listAffinities(50),
+            affinityEvents: this.gateway.memory.listAffinityEvents(null, 20),
           });
         }
 
@@ -166,8 +236,12 @@ export class ControlApiServer {
             this.gateway.config._meta.dataDir,
             String(body.content ?? '')
           );
-          this.publishEvent('persona_updated', '人设已更新并将在下一轮自动热生效');
-          return sendJson(res, 200, { ok: true, path: this.gateway.config._meta.personaPath });
+          const profile = this.gateway.reloadPersonaProfile({ retireActiveEpisodes: true });
+          const summary = profile
+            ? `人设已更新并热生效（活跃度:${profile.level}${profile.extractedNames?.length ? ' 称呼:' + profile.extractedNames.join('/') : ''}）`
+            : '人设已更新并将在下一轮自动热生效';
+          this.publishEvent('persona_updated', summary, { personaProfile: profile });
+          return sendJson(res, 200, { ok: true, path: this.gateway.config._meta.personaPath, personaProfile: profile });
         }
 
         // Live Config Center (sanitized read + atomic hot-reload save)
@@ -184,10 +258,16 @@ export class ControlApiServer {
         }
 
         if (req.method === 'POST' && url.pathname === '/api/config') {
-          const patch = JSON.parse((await readBody(req)) || '{}');
-          const updated = this.gateway.applyConfigPatch(patch);
+          const rawPatch = JSON.parse((await readBody(req)) || '{}');
+          const configPatch = { ...rawPatch };
+          delete configPatch.lagrange;
+          const updated = this.gateway.applyConfigPatch(configPatch);
           this.publishEvent('config_updated', `配置已更新 (model=${updated.runtime.model})`);
-          return sendJson(res, 200, { ok: true, runtime: updated.runtime, allow: updated.allow });
+          return sendJson(res, 200, {
+            ok: true,
+            runtime: updated.runtime,
+            allow: updated.allow,
+          });
         }
 
         // Dry-run Context Assembly Simulator (0 LLM tokens!)
@@ -213,16 +293,38 @@ export class ControlApiServer {
           });
           if (!body.persist && mockMsg.content) recent.push(mockMsg);
           const activeSpeakers = [...new Set(recent.filter((m) => !m.isSelf).map((m) => m.userId))];
-          const autoRecalls = this.gateway.memory.autoRecallForWindow(chatKey, recent, { nowMs });
+          const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
+          const sharedGroups = dmTargetId && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
+            ? this.gateway.memory.resolveSharedGroupsForUser(dmTargetId, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
+            : [];
+          const sharedGroupCores = chatKey.startsWith('private:')
+            ? sharedGroups.slice(0, 2).map((grpKey) => ({
+                chatKey: grpKey,
+                content: String(this.gateway.memory.getCoreBlock(grpKey, 'group_core').content || '').trim(),
+              })).filter((g) => g.content)
+            : [];
+          const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.gateway.memory.getRecentMediaIndex === 'function'
+            ? this.gateway.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
+            : [];
+          const autoRecalls = this.gateway.memory.autoRecallForWindow(chatKey, recent, { extraScopes: sharedGroups, nowMs });
           const frame = buildEpisodeFrame({
             chatKey,
             botSelfId: this.gateway.selfInfo.userId || 'bot',
             personaText: loadPersonaText(this.gateway.config._meta.personaPath),
             groupCore: this.gateway.memory.getCoreBlock(chatKey, 'group_core').content,
+            sharedGroups,
+            sharedGroupCores,
+            sharedGroupFiles,
             workingNotes: this.gateway.memory.getCoreBlock(chatKey, 'working_notes').content,
             speakerCards: this.gateway.memory.getActiveSpeakerCards(chatKey, activeSpeakers),
+            affinities: this.gateway.memory.getAffinitiesForUsers([...new Set([...activeSpeakers, ...(dmTargetId ? [dmTargetId] : [])])]),
+            allowedDmUsers: this.gateway.config.allow?.private || [],
             autoRecalls,
-            slangMatches: this.gateway.memory.matchSlangInText(chatKey, recent.map((m) => m.content).join(' '), 4),
+            slangMatches: this.gateway.memory.matchSlangInText(
+              chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
+              recent.map((m) => m.content).join(' '),
+              4
+            ),
             recentMessages: recent,
             triggerSummary: 'Dry-Run Simulator Preview',
             nowMs,
@@ -238,8 +340,14 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/memory/recall') {
           const body = JSON.parse((await readBody(req)) || '{}');
+          const ck = String(body.chat_key || body.chatKey || defaultGroup);
+          const dmUid = ck.startsWith('private:') ? ck.slice('private:'.length) : '';
+          const extraScopes = dmUid && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
+            ? this.gateway.memory.resolveSharedGroupsForUser(dmUid, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
+            : [];
           const resData = this.gateway.memory.recall({
-            chatKey: body.chat_key || body.chatKey || defaultGroup,
+            chatKey: ck,
+            extraScopes,
             query: body.query || '',
             userId: body.user_id || body.userId || null,
             kinds: body.kinds || null,
@@ -265,6 +373,56 @@ export class ControlApiServer {
         if (req.method === 'POST' && url.pathname === '/api/mcp/send') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const out = await this.gateway.handleMcpSend(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/image') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpImage(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/cua/status') {
+          const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+          const out = await this.gateway.getCuaStatus({ force });
+          return sendJson(res, 200, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/cua/keep-awake') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const enabled = Boolean(body.enabled);
+          this.gateway.applyConfigPatch({ runtime: { keepDisplayAwake: enabled } });
+          this.publishEvent('keep_awake_updated', enabled ? '已开启防息屏保活 (caffeinate)' : '已关闭防息屏保活');
+          const status = await this.gateway.getCuaStatus({ force: true });
+          return sendJson(res, 200, status);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/router/global-mute') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const muteMinutes = Number(body.muteMinutes ?? body.minutes ?? 0) || 0;
+          const out = this.gateway.router.setGlobalMute({ muteMinutes });
+          this.publishEvent(
+            'global_mute_updated',
+            out.globalMuted ? `已开启全局静音 (${muteMinutes} 分钟)` : '已恢复全局聊天响应'
+          );
+          return sendJson(res, 200, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/file') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpFile(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/open-file') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpOpenFile(body);
+          return sendJson(res, out.ok ? 200 : (out.blockedBySecurity ? 403 : 400), out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/url') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpUrl(body);
           return sendJson(res, out.ok ? 200 : 400, out);
         }
 

@@ -208,8 +208,50 @@ export function openMemoryDatabase(dbPath) {
       ON turn_traces(chat_key, ts_ms DESC);
     CREATE INDEX IF NOT EXISTS idx_turn_traces_ts
       ON turn_traces(ts_ms DESC);
+
+    -- Extensible global per-user affinity / relationship state (shared across group & DM)
+    CREATE TABLE IF NOT EXISTS user_affinities (
+      user_id TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL DEFAULT '',
+      score REAL NOT NULL DEFAULT 50,
+      stage TEXT NOT NULL DEFAULT '亲近',
+      mood TEXT NOT NULL DEFAULT '平静',
+      relation_label TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '{}',
+      last_reason TEXT NOT NULL DEFAULT '',
+      interaction_count INTEGER NOT NULL DEFAULT 0,
+      updated_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS affinity_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      delta REAL NOT NULL,
+      score_after REAL NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'llm',
+      ts_ms INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_affinity_events_user_ts
+      ON affinity_events(user_id, ts_ms DESC);
   `);
 
   db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).run(String(SCHEMA_VERSION));
   return db;
+}
+
+/**
+ * Opens an existing memory SQLite database in zero-DDL, read-only mode.
+ * Used by latency-sensitive PreToolUse hooks so they never acquire write locks or run schema DDL.
+ */
+export function openMemoryDatabaseReadOnly(dbPath) {
+  if (!dbPath || dbPath === ':memory:' || !fs.existsSync(dbPath)) return null;
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 2000;');
+    return db;
+  } catch {
+    return null;
+  }
 }

@@ -1,6 +1,6 @@
 {
   "display_name": "QQ Social Gateway",
-  "description": "Cross-platform OneBot v11 Gateway (Reverse WS for native macOS Lagrange.OneBot + Forward WS/HTTP for SnowLuma), 4-tier SQLite memory engine, Gemini Helium bounded episode scheduler, and WebUI Console.",
+  "description": "Cross-platform OneBot v11 Gateway (Reverse WS for built-in Native Headless NTQQ engine + Forward WS/HTTP for SnowLuma), 4-tier SQLite memory engine, Gemini Helium bounded episode scheduler, and WebUI Console.",
   "command": "node",
   "args": ["run-gateway.mjs"],
   "restart_policy": "always",
@@ -14,7 +14,7 @@
   "arguments": [
     {
       "key": "ONEBOT_TRANSPORT",
-      "description": "OneBot v11 transport: reverse-ws (recommended on macOS with native Lagrange.OneBot), forward-ws (SnowLuma/NapCat), or auto.",
+      "description": "OneBot v11 transport: reverse-ws (recommended on macOS with built-in Native NTQQ engine), forward-ws (SnowLuma/NapCat), or auto.",
       "string_arg": {
         "default_value": "auto",
         "placeholder": "reverse-ws | forward-ws | auto"
@@ -38,10 +38,10 @@
     },
     {
       "key": "CHAT_MODEL",
-      "description": "Antigravity model for QQ chat replies (recommended: gemini-helium-high for low hallucination).",
+      "description": "Antigravity model for QQ chat replies (recommended: gemini-helium-low for fast responses).",
       "string_arg": {
-        "default_value": "gemini-helium-high",
-        "placeholder": "gemini-helium-high"
+        "default_value": "gemini-helium-low",
+        "placeholder": "gemini-helium-low"
       }
     },
     {
@@ -55,7 +55,8 @@
   ],
   "agent_permissions": {
     "access_grants": [
-      "mcp(qq-agent_qq-hub/*)"
+      "mcp(qq-agent_qq-hub/*)",
+      "mcp(computer-use_cua/*)"
     ]
   }
 }

@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { estimateTokens } from '../memory/tokenizer.mjs';
 
+const SUBAGENT_CREATED_RE = /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
+
 export function resolveAntigravityAppDataDir() {
   if (process.env.ANTIGRAVITY_APP_DATA_DIR) return path.resolve(process.env.ANTIGRAVITY_APP_DATA_DIR);
   return path.join(os.homedir(), '.gemini', 'antigravity');
@@ -32,6 +34,158 @@ function readJsonlLines(filePath) {
   return out;
 }
 
+function sliceTurnSteps(compactSteps, turnIndex = null) {
+  const userIndices = [];
+  compactSteps.forEach((s, i) => {
+    if (s.type === 'USER_INPUT') userIndices.push(i);
+  });
+
+  let startIdx = 0;
+  let endIdx = compactSteps.length;
+  if (userIndices.length > 0) {
+    const requested = turnIndex === null || turnIndex === undefined ? null : Number(turnIndex);
+    const slot =
+      requested !== null && Number.isFinite(requested) && requested >= 1 && userIndices.length >= requested
+        ? requested - 1
+        : userIndices.length - 1;
+    startIdx = userIndices[slot];
+    endIdx = slot + 1 < userIndices.length ? userIndices[slot + 1] : compactSteps.length;
+  }
+
+  return compactSteps.slice(startIdx, endIdx);
+}
+
+/**
+ * Inspects whether the target turn in `transcript.jsonl` spawned any async subagents
+ * and whether all of them have delivered their `SYSTEM_MESSAGE` wakeup AND the parent
+ * has finished its post-wakeup `PLANNER_RESPONSE`.
+ */
+export function inspectTurnSubagentState(
+  conversationId,
+  turnIndex = null,
+  { appDataDir = resolveAntigravityAppDataDir() } = {}
+) {
+  const empty = {
+    hasSubagents: false,
+    spawnedIds: [],
+    pendingSubagentIds: [],
+    awaitingSpawnFlush: false,
+    awaitingPostWakePlanner: false,
+    allSettled: true,
+  };
+  const paths = resolveTranscriptPaths(conversationId, appDataDir);
+  const compactSteps = readJsonlLines(paths.compact);
+  if (compactSteps.length === 0) return empty;
+
+  const slice = sliceTurnSteps(compactSteps, turnIndex);
+  if (slice.length === 0) return empty;
+
+  const spawnedMap = new Map();
+  for (let idx = 0; idx < slice.length; idx += 1) {
+    const step = slice[idx];
+    const pos = typeof step.step_index === 'number' ? step.step_index : idx;
+    if (step.type === 'GENERIC' && step.status === 'DONE' && typeof step.content === 'string') {
+      SUBAGENT_CREATED_RE.lastIndex = 0;
+      let m;
+      while ((m = SUBAGENT_CREATED_RE.exec(step.content)) !== null) {
+        const subId = m[1].toLowerCase();
+        if (!spawnedMap.has(subId)) {
+          spawnedMap.set(subId, pos);
+        }
+      }
+    }
+  }
+
+  const lastStep = slice[slice.length - 1];
+  const awaitingSpawnFlush = Boolean(
+    lastStep?.type === 'PLANNER_RESPONSE' &&
+      Array.isArray(lastStep.tool_calls) &&
+      lastStep.tool_calls.some((tc) => tc?.name === 'invoke_subagent')
+  );
+
+  // Zero-overhead fast path when no subagents were invoked in this turn
+  if (spawnedMap.size === 0 && !awaitingSpawnFlush) {
+    return empty;
+  }
+
+  const pendingSubagentIds = [];
+  let maxWakeupPos = -1;
+  for (const [subId, spawnPos] of spawnedMap.entries()) {
+    let matchedWakePos = -1;
+    for (let idx = 0; idx < slice.length; idx += 1) {
+      const step = slice[idx];
+      const pos = typeof step.step_index === 'number' ? step.step_index : idx;
+      if (
+        pos > spawnPos &&
+        step.type === 'SYSTEM_MESSAGE' &&
+        String(step.content || '').toLowerCase().includes(subId)
+      ) {
+        matchedWakePos = Math.max(matchedWakePos, pos);
+      }
+    }
+    if (matchedWakePos < 0) {
+      pendingSubagentIds.push(subId);
+    } else {
+      maxWakeupPos = Math.max(maxWakeupPos, matchedWakePos);
+    }
+  }
+
+  let awaitingPostWakePlanner = false;
+  if (pendingSubagentIds.length === 0 && !awaitingSpawnFlush) {
+    const hasPostWakePlanner = slice.some((step, idx) => {
+      const pos = typeof step.step_index === 'number' ? step.step_index : idx;
+      return pos > maxWakeupPos && step.type === 'PLANNER_RESPONSE';
+    });
+    if (!hasPostWakePlanner || lastStep?.type === 'SYSTEM_MESSAGE') {
+      awaitingPostWakePlanner = true;
+    }
+  }
+
+  const allSettled = pendingSubagentIds.length === 0 && !awaitingSpawnFlush && !awaitingPostWakePlanner;
+  return {
+    hasSubagents: true,
+    spawnedIds: [...spawnedMap.keys()],
+    pendingSubagentIds,
+    awaitingSpawnFlush,
+    awaitingPostWakePlanner,
+    allSettled,
+  };
+}
+
+function summarizeSubagentTranscript(subagentId, appDataDir) {
+  const subPaths = resolveTranscriptPaths(subagentId, appDataDir);
+  const subSteps = readJsonlLines(subPaths.compact);
+  if (subSteps.length === 0) return null;
+
+  let model = '';
+  const toolsSet = new Set();
+  let inputTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+
+  for (const s of subSteps) {
+    if (s.type !== 'PLANNER_RESPONSE') continue;
+    if (s.model) model = String(s.model);
+    inputTokens += Number(s.input_tokens || 0);
+    cacheReadTokens += Number(s.cache_read_tokens || 0);
+    outputTokens += Number(s.output_tokens || 0);
+    if (Array.isArray(s.tool_calls)) {
+      for (const tc of s.tool_calls) {
+        if (tc?.name) toolsSet.add(String(tc.name));
+      }
+    }
+  }
+
+  return {
+    subagentId,
+    model,
+    tools: [...toolsSet],
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+  };
+}
+
 /**
  * Extracts structured thinking steps, tool calls, and real server token metrics
  * for a given 1-based turn index within an Antigravity conversation.
@@ -49,24 +203,12 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
     return fullSteps.find((s) => s.step_index === idx) || null;
   };
 
-  // Partition conversation steps by USER_INPUT boundaries
-  const userIndices = [];
-  compactSteps.forEach((s, i) => {
-    if (s.type === 'USER_INPUT') userIndices.push(i);
-  });
-
-  let startIdx = 0;
-  let endIdx = compactSteps.length;
-  if (userIndices.length > 0) {
-    const slot = Math.max(0, Math.min(userIndices.length - 1, Number(turnIndex) - 1));
-    startIdx = userIndices[slot];
-    endIdx = slot + 1 < userIndices.length ? userIndices[slot + 1] : compactSteps.length;
-  }
-
-  const slice = compactSteps.slice(startIdx, endIdx);
+  const slice = sliceTurnSteps(compactSteps, turnIndex);
   const thinkingSteps = [];
   const toolCalls = [];
   const sentMessages = [];
+  const spawnedSubagents = [];
+  const seenSubagentIds = new Set();
   let model = '';
   let inputTokens = 0;
   let cacheReadTokens = 0;
@@ -74,9 +216,25 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
   let plannerRounds = 0;
   let assistantText = '';
 
-  for (const step of slice) {
+  for (let idx = 0; idx < slice.length; idx += 1) {
+    const step = slice[idx];
     const needsFull = Array.isArray(step.truncated_fields) && step.truncated_fields.includes('thinking');
     const resolved = needsFull ? (getFullStep(step.step_index) || step) : step;
+
+    if (resolved.type === 'GENERIC' && resolved.status === 'DONE' && typeof resolved.content === 'string') {
+      SUBAGENT_CREATED_RE.lastIndex = 0;
+      let m;
+      while ((m = SUBAGENT_CREATED_RE.exec(resolved.content)) !== null) {
+        const subId = m[1].toLowerCase();
+        if (!seenSubagentIds.has(subId)) {
+          seenSubagentIds.add(subId);
+          spawnedSubagents.push({
+            subId,
+            stepIndex: typeof resolved.step_index === 'number' ? resolved.step_index : idx,
+          });
+        }
+      }
+    }
 
     if (resolved.type === 'PLANNER_RESPONSE') {
       plannerRounds += 1;
@@ -113,10 +271,30 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
           });
           if (String(tc.name || '').includes('qq_send')) {
             const rawMsgs = tc.args?.messages ?? tc.args?.Arguments?.messages;
-            if (rawMsgs) sentMessages.push(rawMsgs);
+            const rawShot = tc.args?.image_shot ?? tc.args?.Arguments?.image_shot;
+            if (rawShot) {
+              if (rawMsgs) {
+                sentMessages.push({ messages: rawMsgs, image_shot: rawShot });
+              } else {
+                sentMessages.push(`[image_shot:${rawShot}]`);
+              }
+            } else if (rawMsgs) {
+              sentMessages.push(rawMsgs);
+            }
           }
         }
       }
+    }
+  }
+
+  for (const { subId, stepIndex } of spawnedSubagents) {
+    const summary = summarizeSubagentTranscript(subId, appDataDir);
+    if (summary) {
+      toolCalls.push({
+        stepIndex,
+        name: 'subagent_summary',
+        args: summary,
+      });
     }
   }
 

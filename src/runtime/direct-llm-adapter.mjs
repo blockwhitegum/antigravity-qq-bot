@@ -95,7 +95,7 @@ export class DirectLlmRuntimeAdapter {
     const coreHash = this.memory.getCoreSnapshotHash(chatKey, activeSpeakerIds) + ':' + estimateTokens(personaText);
     const activeEp = this.memory.getActiveEpisode(chatKey);
     const maxTurns = Number(this.config.runtime.maxEpisodeTurns) || 6;
-    const idleMs = Number(this.config.runtime.episodeIdleMs) || 720_000;
+    const idleMs = Number(this.config.runtime.episodeIdleMs) || 270_000;
     const latestSeq = recentMessages.length > 0 ? recentMessages[recentMessages.length - 1].seq : 0;
 
     let reuse = null;
@@ -109,7 +109,11 @@ export class DirectLlmRuntimeAdapter {
       }
     }
 
-    const autoRecalls = this.memory.autoRecallForWindow(chatKey, recentMessages, { nowMs });
+    const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
+    const sharedGroups = dmTargetId && typeof this.memory.resolveSharedGroupsForUser === 'function'
+      ? this.memory.resolveSharedGroupsForUser(dmTargetId, this.config.allow?.groups || [], { ownerQQ: this.config.ownerQQ })
+      : [];
+    const autoRecalls = this.memory.autoRecallForWindow(chatKey, recentMessages, { extraScopes: sharedGroups, nowMs });
 
     if (reuse) {
       const prevSeq = this.episodeLastSeq.get(reuse.id) || 0;
@@ -131,7 +135,7 @@ export class DirectLlmRuntimeAdapter {
         episodeId: reuse.id,
         turnIndex: reuse.turnCount + 1,
         model: creds.model,
-        promptTokensEst: reuse.promptTokensEst + delta.tokensEst,
+        promptTokensEst: delta.tokensEst,
         deltaTokensEst: delta.tokensEst,
         cachedPrefixTokensEst: reuse.promptTokensEst,
         latencyMs: Date.now() - startMs,
@@ -139,15 +143,31 @@ export class DirectLlmRuntimeAdapter {
       return { ok: true, reusedEpisode: true, episodeId: reuse.id };
     }
 
+    const sharedGroupCores = chatKey.startsWith('private:')
+      ? sharedGroups.slice(0, 2).map((grpKey) => ({
+          chatKey: grpKey,
+          content: String(this.memory.getCoreBlock(grpKey, 'group_core').content || '').trim(),
+        })).filter((g) => g.content)
+      : [];
+    const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.memory.getRecentMediaIndex === 'function'
+      ? this.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
+      : [];
     const frame = buildEpisodeFrame({
       chatKey,
       botSelfId,
       personaText,
       groupCore: this.memory.getCoreBlock(chatKey, 'group_core').content,
+      sharedGroups,
+      sharedGroupCores,
+      sharedGroupFiles,
       workingNotes: this.memory.getCoreBlock(chatKey, 'working_notes').content,
       speakerCards: this.memory.getActiveSpeakerCards(chatKey, activeSpeakerIds),
       autoRecalls,
-      slangMatches: this.memory.matchSlangInText(chatKey, recentMessages.map((m) => m.content).join(' '), 4),
+      slangMatches: this.memory.matchSlangInText(
+        chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
+        recentMessages.map((m) => m.content).join(' '),
+        4
+      ),
       recentMessages,
       triggerSummary,
       nowMs,

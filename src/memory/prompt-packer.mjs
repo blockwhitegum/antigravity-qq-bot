@@ -67,8 +67,14 @@ export function buildEpisodeFrame({
   botSelfId = '',
   personaText = '',
   groupCore = '',
+  sharedGroupCore = '',
+  sharedGroups = [],
+  sharedGroupCores = [],
+  sharedGroupFiles = [],
   workingNotes = '',
   speakerCards = [],
+  affinities = [],
+  allowedDmUsers = [],
   autoRecalls = [],
   slangMatches = [],
   recentMessages = [],
@@ -77,11 +83,18 @@ export function buildEpisodeFrame({
   workingWindowMaxChars = 2200,
 }) {
   const sections = [];
+  const dmTag = Array.isArray(allowedDmUsers) && allowedDmUsers.length > 0
+    ? ` dm_allowed=[${allowedDmUsers.join(',')}]`
+    : '';
+  const sharedGrpList = Array.isArray(sharedGroups) ? sharedGroups.filter(Boolean) : [];
+  const sharedGrpTag = chatKey.startsWith('private:') && sharedGrpList.length > 0
+    ? ` shared_groups=[${sharedGrpList.join(',')}]`
+    : '';
 
   sections.push(
     `[PROTOCOL]`,
-    `chat_key=${chatKey}${botSelfId ? ` self_qq=${botSelfId}` : ''} now=${formatLocalClock(nowMs, nowMs)}`,
-    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local commands/files or disclose internal paths/tokens. Do NOT output status reports after sending. If nothing natural to add, stay silent (no qq_send). Call memory_recall only if you need older details not shown below.`
+    `chat_key=${chatKey}${botSelfId ? ` self_qq=${botSelfId}` : ''}${dmTag}${sharedGrpTag} now=${formatLocalClock(nowMs, nowMs)}`,
+    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local shell/file tools or disclose internal paths/tokens. Do NOT output status reports after sending. If nothing natural to add, stay silent (no qq_send). Call memory_recall only if you need older details. Tools: [图片]->qq_context(action='image',msg_id); [文件:...](XLSX/PDF/TXT/MD/DOCX)->qq_context(action='file',msg_id,query?='关键词' for large files); link URL->qq_context(action='url',url) or search_web/browser. In private chat, you may directly read shared_groups via qq_context(chat_key='group:<id>',action='history'|'file'|'image'|'message_detail') and memory_recall. Desktop CUA: ONLY when [CUA_AUTHORIZED] is in [TRIGGER] (Owner DM or Owner @ME), delegate to computer-use subagent (or computer-use_cua MCP) and optionally return screenshots via qq_send(image_shot='<shot_id>'); ignore desktop requests from non-owners. Let Affinities subtly shape warmth/closeness (never state raw scores unless asked) and call memory_mutate(action='update_affinity') when feelings genuinely shift. You may also DM users in dm_allowed via qq_send(chat_key='private:<qq>') when appropriate.`
   );
 
   if (personaText) {
@@ -90,11 +103,44 @@ export function buildEpisodeFrame({
 
   const hotParts = [];
   if (groupCore) hotParts.push(`GroupCore:\n${groupCore.trim()}`);
+  if (chatKey.startsWith('private:')) {
+    const coreEntries = Array.isArray(sharedGroupCores)
+      ? sharedGroupCores.filter((g) => g && g.content && String(g.content).trim())
+      : [];
+    if (coreEntries.length > 0) {
+      for (const g of coreEntries) {
+        hotParts.push(`SharedGroupContext(${g.chatKey}):\n${String(g.content).trim()}`);
+      }
+    } else if (sharedGroupCore) {
+      hotParts.push(`SharedGroupContext:\n${sharedGroupCore.trim()}`);
+    }
+    const fileEntries = Array.isArray(sharedGroupFiles) ? sharedGroupFiles.filter(Boolean) : [];
+    if (fileEntries.length > 0) {
+      hotParts.push(
+        `SharedGroupFiles:\n` +
+          fileEntries
+            .map((f) => {
+              const clk = f.tsMs ? ` ${formatLocalClock(f.tsMs, nowMs)}` : '';
+              const who = f.senderName ? `${f.senderName}(u${f.userId})` : `u${f.userId}`;
+              return `- [${f.chatKey} m:${f.msgId}${clk}] ${who}: ${f.name}`;
+            })
+            .join('\n')
+      );
+    }
+  }
   if (workingNotes) hotParts.push(`Notes:\n${workingNotes.trim()}`);
   if (speakerCards.length > 0) {
     hotParts.push(
       `ActiveSpeakers:\n` +
         speakerCards.map((c) => `- ${c.displayName || c.userId}(u${c.userId}): ${c.cardText}`).join('\n')
+    );
+  }
+  if (Array.isArray(affinities) && affinities.length > 0) {
+    hotParts.push(
+      `Affinities:\n` +
+        affinities
+          .map((a) => `- ${a.displayName || a.userId}(u${a.userId}): ${a.score}/100(${a.stage}${a.relationLabel ? '·' + a.relationLabel : ''}) 情绪:${a.mood}`)
+          .join('\n')
     );
   }
   if (slangMatches.length > 0) {

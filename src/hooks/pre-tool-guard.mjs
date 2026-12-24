@@ -5,11 +5,10 @@
 // or spawn subagents — even if a group member attempts prompt injection.
 // Normal non-QQ Antigravity conversations are untouched (returns {}).
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
-import { CognitiveMemoryEngine } from '../memory/engine.mjs';
+import { openMemoryDatabaseReadOnly } from '../memory/schema.mjs';
 
 const ALLOWED_QQ_TOOLS = new Set([
   'qq_send',
@@ -30,6 +29,30 @@ const ALLOWED_MCP_SERVERS = new Set([
   'qq-hub',
 ]);
 
+const ALLOWED_CUA_MCP_SERVERS = new Set([
+  'computer-use_cua',
+  'cua',
+]);
+
+const ALLOWED_CUA_TOOLS = new Set([
+  'cua_status',
+  'cua_list_windows',
+  'cua_ax_tree',
+  'cua_screenshot',
+  'cua_act',
+  'cua_mouse',
+  'cua_keyboard',
+  'cua_app',
+]);
+
+function extractChatKeyFromInput(lastInput) {
+  const protoMatch = /^\[PROTOCOL\]\nchat_key=((?:group|private):\d+)/.exec(lastInput);
+  if (protoMatch) return protoMatch[1];
+  const deltaMatch = /^\[DELTA chat=((?:group|private):\d+)/.exec(lastInput);
+  if (deltaMatch) return deltaMatch[1];
+  return '';
+}
+
 function extractBareToolName(toolName, toolArgs) {
   const name = String(toolName ?? '').trim();
   if (name === 'call_mcp_tool') {
@@ -38,21 +61,62 @@ function extractBareToolName(toolName, toolArgs) {
     return { isMcp: true, server: srv, tool: t };
   }
   // Eager plugin MCP tool formats: mcp_<plugin>_<server>_<tool> or mcp__<server>__<tool>
-  const eagerPlugin = /^mcp_(qq-agent_qq-hub|qq-hub)_(.+)$/.exec(name);
+  const eagerPlugin = /^mcp_(qq-agent_qq-hub|qq-hub|computer-use_cua|cua)_(.+)$/.exec(name);
   if (eagerPlugin) {
     return { isMcp: true, server: eagerPlugin[1], tool: eagerPlugin[2] };
   }
-  const doubleUnder = /^mcp__(qq-agent_qq-hub|qq-hub)__(.+)$/.exec(name);
+  const doubleUnder = /^mcp__(qq-agent_qq-hub|qq-hub|computer-use_cua|cua)__(.+)$/.exec(name);
   if (doubleUnder) {
     return { isMcp: true, server: doubleUnder[1], tool: doubleUnder[2] };
   }
   return { isMcp: false, server: '', tool: name };
 }
 
+function isComputerUseAuthorizedForSession({
+  looksLikeConsolidator,
+  allowComputerUse,
+  computerUseAllowOwnerGroupAt,
+  ownerQQ,
+  effectiveChatKey,
+  cuaGrant,
+  nowMs = Date.now(),
+}) {
+  if (looksLikeConsolidator || !allowComputerUse) return false;
+  const cleanOwner = String(ownerQQ ?? '').trim();
+  if (!cleanOwner || !effectiveChatKey) return false;
+  if (effectiveChatKey === `private:${cleanOwner}`) {
+    return true;
+  }
+  if (computerUseAllowOwnerGroupAt && effectiveChatKey.startsWith('group:')) {
+    if (
+      cuaGrant &&
+      String(cuaGrant.chatKey) === effectiveChatKey &&
+      String(cuaGrant.grantedBy) === cleanOwner &&
+      Number(cuaGrant.expiresAtMs || 0) > nowMs
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Pure policy evaluator (exported for unit tests).
  */
-export function evaluatePreToolUse(payload, { managedInfo = { managed: false }, allowWebSearch = false } = {}) {
+export function evaluatePreToolUse(
+  payload,
+  {
+    managedInfo = { managed: false },
+    allowWebSearch = false,
+    allowBrowser = false,
+    allowComputerUse = false,
+    computerUseAllowOwnerGroupAt = true,
+    ownerQQ = '',
+    cuaGrant = null,
+    allowedSharedGroups = null,
+    nowMs = Date.now(),
+  } = {}
+) {
   const lastInput = String(payload?.lastUserInput ?? '');
   const looksLikeConsolidator =
     (managedInfo.managed && String(managedInfo.chatKey || '').startsWith('consolidate:')) ||
@@ -69,6 +133,17 @@ export function evaluatePreToolUse(payload, { managedInfo = { managed: false }, 
     return {};
   }
 
+  const effectiveChatKey = String(managedInfo?.chatKey || extractChatKeyFromInput(lastInput) || '').trim();
+  const canUseCua = isComputerUseAuthorizedForSession({
+    looksLikeConsolidator,
+    allowComputerUse,
+    computerUseAllowOwnerGroupAt,
+    ownerQQ,
+    effectiveChatKey,
+    cuaGrant,
+    nowMs,
+  });
+
   const toolCall = payload?.toolCall ?? {};
   const rawName = String(toolCall.name ?? '');
   const args = toolCall.args ?? {};
@@ -77,6 +152,29 @@ export function evaluatePreToolUse(payload, { managedInfo = { managed: false }, 
   if (parsed.isMcp && ALLOWED_MCP_SERVERS.has(parsed.server)) {
     const allowSet = looksLikeConsolidator ? ALLOWED_CONSOLIDATOR_TOOLS : ALLOWED_QQ_TOOLS;
     if (allowSet.has(parsed.tool)) {
+      // Cross-group privacy guard in non-owner DM sessions
+      const cleanOwner = String(ownerQQ ?? '').trim();
+      const targetChatKey = String(args?.chat_key ?? args?.Arguments?.chat_key ?? '').trim();
+      if (
+        !looksLikeConsolidator &&
+        effectiveChatKey.startsWith('private:') &&
+        effectiveChatKey !== `private:${cleanOwner}` &&
+        targetChatKey.startsWith('group:')
+      ) {
+        if (Array.isArray(allowedSharedGroups) && !allowedSharedGroups.includes(targetChatKey)) {
+          return {
+            decision: 'deny',
+            reason: `QQ Bot privacy boundary: '${effectiveChatKey}' is not authorized to access '${targetChatKey}'.`,
+          };
+        }
+        const mutAction = String(args?.action ?? args?.Arguments?.action ?? '').trim();
+        if (parsed.tool === 'memory_mutate' && mutAction === 'set_core_block') {
+          return {
+            decision: 'deny',
+            reason: `QQ Bot privacy boundary: non-owner DM cannot overwrite group_core for '${targetChatKey}'.`,
+          };
+        }
+      }
       return { decision: 'allow' };
     }
     return {
@@ -87,7 +185,31 @@ export function evaluatePreToolUse(payload, { managedInfo = { managed: false }, 
     };
   }
 
-  if (!looksLikeConsolidator && allowWebSearch && rawName === 'search_web') {
+  if (parsed.isMcp && ALLOWED_CUA_MCP_SERVERS.has(parsed.server)) {
+    if (canUseCua && ALLOWED_CUA_TOOLS.has(parsed.tool)) {
+      return { decision: 'allow' };
+    }
+    return {
+      decision: 'deny',
+      reason: `QQ Bot Computer Use boundary: '${parsed.tool}' is only permitted in Owner DM or active Owner-@ group turns when allowComputerUse is enabled.`,
+    };
+  }
+
+  if (!looksLikeConsolidator && allowWebSearch && (rawName === 'search_web' || rawName === 'read_url_content')) {
+    return { decision: 'allow' };
+  }
+
+  if (!looksLikeConsolidator && rawName === 'invoke_subagent') {
+    const subType = String(args?.TypeName ?? args?.typeName ?? '').trim();
+    if (allowBrowser && subType === 'browser') {
+      return { decision: 'allow' };
+    }
+    if (canUseCua && subType === 'computer-use') {
+      return { decision: 'allow' };
+    }
+  }
+
+  if (!looksLikeConsolidator && (allowBrowser || canUseCua) && rawName === 'send_message') {
     return { decision: 'allow' };
   }
 
@@ -95,6 +217,109 @@ export function evaluatePreToolUse(payload, { managedInfo = { managed: false }, 
     decision: 'deny',
     reason: `QQ Bot security boundary: tool '${rawName}' is strictly blocked in QQ chat sessions.`,
   };
+}
+
+/**
+ * Lightweight zero-DDL read-only SQLite lookup for the PreToolUse hook.
+ * Never opens a write lock, never runs CREATE TABLE/INDEX, and short-circuits
+ * immediately for non-QQ Antigravity conversations.
+ */
+export function loadGuardDbStateReadOnly(
+  dbPath,
+  {
+    conversationId = '',
+    lastUserInput = '',
+    allowGroups = [],
+    ownerQQ = '',
+    nowMs = Date.now(),
+  } = {}
+) {
+  const empty = { managedInfo: { managed: false }, cuaGrant: null, allowedSharedGroups: null };
+  const db = openMemoryDatabaseReadOnly(dbPath);
+  if (!db) return empty;
+  try {
+    let managedInfo = { managed: false };
+    const convId = String(conversationId ?? '').trim();
+    if (convId) {
+      try {
+        const row = db
+          .prepare(`SELECT id, chat_key, status FROM episodes WHERE conversation_id = ? LIMIT 1`)
+          .get(convId);
+        if (row) {
+          managedInfo = { managed: true, episodeId: row.id, chatKey: row.chat_key, status: row.status };
+        }
+      } catch {
+        // Ignore missing table on freshly created/empty DB
+      }
+    }
+
+    const lastInput = String(lastUserInput ?? '');
+    const isConsolidation =
+      (managedInfo.managed && String(managedInfo.chatKey || '').startsWith('consolidate:')) ||
+      lastInput.startsWith('[SLEEP_TIME_CONSOLIDATION');
+    const effChat = String(managedInfo.chatKey || extractChatKeyFromInput(lastInput) || '').trim();
+
+    if (!managedInfo.managed && !effChat && !isConsolidation) {
+      return empty;
+    }
+
+    let cuaGrant = null;
+    if (effChat) {
+      try {
+        const row = db
+          .prepare(`SELECT value FROM meta WHERE key = ? LIMIT 1`)
+          .get(`cua_grant:${effChat}`);
+        if (row?.value) {
+          const parsed = JSON.parse(row.value);
+          if (parsed && Number(parsed.expiresAtMs || 0) > nowMs) {
+            cuaGrant = parsed;
+          }
+        }
+      } catch {}
+    }
+
+    let allowedSharedGroups = null;
+    if (effChat.startsWith('private:')) {
+      const dmUid = effChat.slice('private:'.length).trim();
+      const cleanOwner = String(ownerQQ ?? '').trim();
+      const normalizedGroups = [...new Set(
+        (allowGroups || [])
+          .map((g) => String(g ?? '').trim())
+          .filter(Boolean)
+          .map((g) => (g.startsWith('group:') ? g : `group:${g}`))
+      )];
+      if (cleanOwner && dmUid === cleanOwner) {
+        allowedSharedGroups = normalizedGroups;
+      } else if (dmUid && normalizedGroups.length > 0) {
+        const shared = [];
+        for (const grpKey of normalizedGroups) {
+          let found = false;
+          try {
+            const mc = db
+              .prepare(`SELECT 1 FROM member_cards WHERE chat_key = ? AND user_id = ? LIMIT 1`)
+              .get(grpKey, dmUid);
+            if (mc) found = true;
+          } catch {}
+          if (!found) {
+            try {
+              const msg = db
+                .prepare(`SELECT 1 FROM messages WHERE chat_key = ? AND user_id = ? LIMIT 1`)
+                .get(grpKey, dmUid);
+              if (msg) found = true;
+            } catch {}
+          }
+          if (found) shared.push(grpKey);
+        }
+        allowedSharedGroups = shared;
+      } else {
+        allowedSharedGroups = [];
+      }
+    }
+
+    return { managedInfo, cuaGrant, allowedSharedGroups };
+  } finally {
+    try { db.close(); } catch {}
+  }
 }
 
 async function runCli() {
@@ -111,21 +336,43 @@ async function runCli() {
   }
 
   let managedInfo = { managed: false };
+  let allowWebSearch = false;
+  let allowBrowser = false;
+  let allowComputerUse = false;
+  let computerUseAllowOwnerGroupAt = true;
+  let ownerQQ = '';
+  let cuaGrant = null;
+  let allowedSharedGroups = null;
   try {
     const cfg = loadConfig();
-    if (fs.existsSync(cfg._meta.dbPath)) {
-      const mem = new CognitiveMemoryEngine(cfg._meta.dbPath, { budgets: cfg.memory.coreBudgets });
-      try {
-        managedInfo = mem.isManagedConversation(payload?.conversationId);
-      } finally {
-        mem.close();
-      }
-    }
+    allowWebSearch = cfg.runtime?.allowWebSearch === true;
+    allowBrowser = cfg.runtime?.allowBrowser === true;
+    allowComputerUse = cfg.runtime?.allowComputerUse === true;
+    computerUseAllowOwnerGroupAt = cfg.runtime?.computerUseAllowOwnerGroupAt !== false;
+    ownerQQ = String(cfg.ownerQQ || '').trim();
+    const dbState = loadGuardDbStateReadOnly(cfg._meta.dbPath, {
+      conversationId: payload?.conversationId,
+      lastUserInput: payload?.lastUserInput,
+      allowGroups: cfg.allow?.groups || [],
+      ownerQQ,
+    });
+    managedInfo = dbState.managedInfo;
+    cuaGrant = dbState.cuaGrant;
+    allowedSharedGroups = dbState.allowedSharedGroups;
   } catch {
     // Fallback to prompt marker detection in evaluatePreToolUse
   }
 
-  const decision = evaluatePreToolUse(payload, { managedInfo, allowWebSearch: false });
+  const decision = evaluatePreToolUse(payload, {
+    managedInfo,
+    allowWebSearch,
+    allowBrowser,
+    allowComputerUse,
+    computerUseAllowOwnerGroupAt,
+    ownerQQ,
+    cuaGrant,
+    allowedSharedGroups,
+  });
   process.stdout.write(JSON.stringify(decision) + '\n');
 }
 

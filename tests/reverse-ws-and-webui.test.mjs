@@ -154,12 +154,22 @@ test('Management WebUI serves 6-tab Studio, Traces, Persona versioning, Live Con
     const base = `http://127.0.0.1:${gw.controlEndpoint.port}`;
     const headers = { 'content-type': 'application/json', 'x-qq-control-token': 'webui_test_token_123456' };
 
-    // 1. HTML WebUI
+    // 1. HTML WebUI & inline script syntax check (and verify legacy Lagrange UI is removed)
     const htmlRes = await fetch(`${base}/?token=webui_test_token_123456`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /思考过程与上下文/);
     assert.match(html, /人格设定工作室/);
+    assert.doesNotMatch(html, /Lagrange\.OneBot/);
+    assert.doesNotMatch(html, /lagrangecore\.org/);
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch, 'WebUI should contain inline script');
+    assert.doesNotThrow(() => new Function(scriptMatch[1]), 'WebUI inline script must parse cleanly');
+
+    // 1b. GET /api/config no longer returns legacy lagrange block
+    const cfgGet = await (await fetch(`${base}/api/config`, { headers })).json();
+    assert.equal(cfgGet.ok, true);
+    assert.equal('lagrange' in cfgGet, false);
 
     // 2. Traces list & detail
     const trRes = await (await fetch(`${base}/api/traces/${traceId}`, { headers })).json();

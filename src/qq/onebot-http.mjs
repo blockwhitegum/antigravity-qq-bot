@@ -69,7 +69,7 @@ export class SafeOneBotHttpClient {
     return { ok: true };
   }
 
-  async call(action, params = {}, { timeoutMs = 15_000 } = {}) {
+  async call(action, params = {}, { timeoutMs = 10_000 } = {}) {
     // Prefer active Reverse WS action RPC (Lagrange.OneBot / NapCat on macOS) when available!
     if (typeof this.wsActionCaller === 'function') {
       const wsRes = await this.wsActionCaller(action, params, { timeoutMs });
@@ -132,12 +132,16 @@ export class SafeOneBotHttpClient {
     if (!parsed || !isChatAllowed(this.config, chatKey)) {
       return { ok: false, error: `Chat ${chatKey} is not in allowlist.` };
     }
-    if (parsed.kind === 'group') {
-      await this.call('group_poke', { group_id: Number(parsed.id), user_id: Number(targetUserId) });
-    } else {
-      await this.call('friend_poke', { user_id: Number(targetUserId || parsed.id) });
+    try {
+      if (parsed.kind === 'group') {
+        await this.call('group_poke', { group_id: Number(parsed.id), user_id: Number(targetUserId) });
+      } else {
+        await this.call('friend_poke', { user_id: Number(targetUserId || parsed.id) });
+      }
+      return { ok: true, poked: String(targetUserId || parsed.id) };
+    } catch (err) {
+      return { ok: false, error: err?.message ?? String(err) };
     }
-    return { ok: true, poked: String(targetUserId || parsed.id) };
   }
 
   /**
@@ -154,6 +158,7 @@ export class SafeOneBotHttpClient {
     messages,
     replyToMsgId = null,
     atUserId = null,
+    imagePath = null,
     nowMs = Date.now(),
   }) {
     const parsed = parseChatKey(chatKey);
@@ -162,7 +167,7 @@ export class SafeOneBotHttpClient {
       return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
     }
 
-    const rawList = Array.isArray(messages) ? messages : [messages];
+    const rawList = messages == null ? [] : (Array.isArray(messages) ? messages : [messages]);
     const cleanBubbles = [];
     for (const item of rawList) {
       const plain = mdToPlain(String(item ?? ''));
@@ -176,12 +181,15 @@ export class SafeOneBotHttpClient {
       }
     }
 
-    if (cleanBubbles.length === 0) {
+    const cleanImagePath = imagePath ? String(imagePath).trim() : '';
+    if (cleanBubbles.length === 0 && !cleanImagePath) {
       return { ok: false, error: 'Nothing to send after plain-text sanitization.' };
     }
 
     const sentIds = [];
     const sentTexts = [];
+    const action = parsed.kind === 'group' ? 'send_group_msg' : 'send_private_msg';
+
     for (let i = 0; i < cleanBubbles.length; i += 1) {
       const rl = this._checkSendRateLimit(nowMs + i * 100);
       if (!rl.ok) {
@@ -203,17 +211,58 @@ export class SafeOneBotHttpClient {
       }
       segments.push({ type: 'text', data: { text: cleanBubbles[i] } });
 
-      const action = parsed.kind === 'group' ? 'send_group_msg' : 'send_private_msg';
       const payload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: segments }
         : { user_id: Number(parsed.id), message: segments };
 
-      const data = await this.call(action, payload);
+      let data;
+      try {
+        data = await this.call(action, payload);
+      } catch (err) {
+        return {
+          ok: sentIds.length > 0,
+          partial: sentIds.length > 0,
+          sentIds,
+          sentTexts,
+          error: err?.message ?? String(err),
+        };
+      }
       this.sendTimestamps.push(Date.now());
       sentIds.push(data?.message_id != null ? String(data.message_id) : null);
       sentTexts.push(cleanBubbles[i]);
     }
 
-    return { ok: true, chatKey: parsed.key, count: sentIds.length, sentIds, sentTexts };
+    let sentImage = false;
+    if (cleanImagePath) {
+      const rl = this._checkSendRateLimit(nowMs + cleanBubbles.length * 100);
+      if (!rl.ok) {
+        return { ok: sentIds.length > 0, partial: sentIds.length > 0, sentIds, sentTexts, sentImage: false, error: rl.error };
+      }
+      if (cleanBubbles.length > 0 && this.paceMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(600, this.paceMs)));
+      }
+      const imgSegments = [{ type: 'image', data: { file: `file://${cleanImagePath}`, path: cleanImagePath } }];
+      const imgPayload = parsed.kind === 'group'
+        ? { group_id: Number(parsed.id), message: imgSegments }
+        : { user_id: Number(parsed.id), message: imgSegments };
+      try {
+        const imgData = await this.call(action, imgPayload, { timeoutMs: 30_000 });
+        this.sendTimestamps.push(Date.now());
+        sentIds.push(imgData?.message_id != null ? String(imgData.message_id) : null);
+        sentTexts.push('[图片:桌面截图]');
+        sentImage = true;
+      } catch (err) {
+        return {
+          ok: sentIds.length > 0,
+          partial: sentIds.length > 0,
+          sentIds,
+          sentTexts,
+          sentImage: false,
+          error: `Image send failed: ${err?.message ?? String(err)}`,
+        };
+      }
+    }
+
+    return { ok: true, chatKey: parsed.key, count: sentIds.length, sentIds, sentTexts, ...(sentImage ? { sentImage: true } : {}) };
   }
 }

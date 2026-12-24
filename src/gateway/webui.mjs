@@ -10,14 +10,20 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
 <title>Antigravity QQ Agent Studio</title>
 <style>
   :root {
-    --bg: #080c16; --panel: #0f1629; --panel2: #141d35; --border: #233052;
-    --text: #e8eefc; --muted: #8a9bc2; --accent: #38bdf8; --teal: #2dd4bf;
+    --bg: #060911; --panel: rgba(15, 22, 41, 0.72); --panel2: rgba(20, 29, 53, 0.78); --border: rgba(148, 163, 210, 0.16);
+    --text: #eef3ff; --muted: #93a4cc; --accent: #38bdf8; --teal: #2dd4bf;
     --indigo: #818cf8; --amber: #fbbf24; --rose: #fb7185; --green: #4ade80;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-size: 13.5px; }
-  .shell { display: grid; grid-template-columns: 236px 1fr; height: 100vh; overflow: hidden; }
-  .sidebar { background: #0b1020; border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px 12px; gap: 6px; }
+  html, body { height: 100%; margin: 0; color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-size: 13.5px;
+    background:
+      radial-gradient(640px 420px at 14% 12%, rgba(99, 102, 241, 0.24), transparent 70%),
+      radial-gradient(580px 380px at 84% 18%, rgba(56, 189, 248, 0.20), transparent 70%),
+      radial-gradient(520px 420px at 52% 92%, rgba(45, 212, 191, 0.14), transparent 72%),
+      var(--bg);
+  }
+  .shell { display: grid; grid-template-columns: 240px 1fr; height: 100vh; overflow: hidden; }
+  .sidebar { background: rgba(9, 13, 26, 0.72); backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px 12px; gap: 6px; }
   .brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
   .logo { width: 32px; height: 32px; border-radius: 9px; background: linear-gradient(135deg, var(--accent), var(--indigo)); display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 14px; }
   .brand-title { font-weight: 700; font-size: 14px; line-height: 1.2; }
@@ -38,21 +44,27 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
   .tab { display: none; }
   .tab.active { display: block; }
 
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
   .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 13px 14px; }
+  .kpi { background: var(--panel); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); border: 1px solid var(--border); box-shadow: inset 0 1px 0 rgba(255,255,255,.06); border-radius: 13px; padding: 13px 14px; }
   .kpi .v { font-size: 22px; font-weight: 700; color: #fff; font-variant-numeric: tabular-nums; }
   .kpi .l { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .card { background: var(--panel); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid var(--border); box-shadow: inset 0 1px 0 rgba(255,255,255,.07), 0 10px 32px rgba(0,0,0,.22); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
   .card h3 { margin: 0 0 11px; font-size: 13.5px; color: var(--teal); letter-spacing: .03em; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
-  input, textarea, select { width: 100%; background: #080d1a; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-family: inherit; font-size: 13px; outline: none; }
-  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  input, textarea, select { width: 100%; background: rgba(7, 11, 24, 0.85); color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font-family: inherit; font-size: 13px; outline: none; }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56,189,248,.14); }
   textarea { font-family: ui-monospace, "SF Mono", Consolas, monospace; line-height: 1.5; resize: vertical; }
-  button.btn { background: linear-gradient(135deg, #0ea5e9, #6366f1); color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; cursor: pointer; font-weight: 600; font-size: 12.5px; white-space: nowrap; }
-  button.btn:hover { filter: brightness(1.08); }
-  button.btn.sec { background: var(--panel2); border: 1px solid var(--border); color: var(--text); }
-  button.btn.danger { background: rgba(251,113,133,.16); border: 1px solid rgba(251,113,133,.4); color: var(--rose); }
+  .btn, button.btn, a.btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; background: linear-gradient(135deg, #0ea5e9, #6366f1); color: #fff; border: 0; border-radius: 9px; padding: 7px 14px; cursor: pointer; font-weight: 600; font-size: 12.5px; white-space: nowrap; text-decoration: none; }
+  .btn:hover, button.btn:hover, a.btn:hover { filter: brightness(1.08); }
+  .btn.sec, button.btn.sec, a.btn.sec { background: var(--panel2); border: 1px solid var(--border); color: var(--text); }
+  .btn.danger, button.btn.danger { background: rgba(251,113,133,.16); border: 1px solid rgba(251,113,133,.4); color: var(--rose); }
+  .qr-frame { width: 224px; height: 224px; margin: 12px auto; border-radius: 16px; background: rgba(255,255,255,.96); padding: 12px; display: grid; place-items: center; box-shadow: 0 12px 36px rgba(56,189,248,.18); }
+  .qr-frame img { width: 100%; height: 100%; object-fit: contain; border-radius: 6px; }
+  .acct-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 10px; background: rgba(255,255,255,.04); border: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 12px; }
+  .acct-pill:hover { border-color: var(--accent); background: rgba(56,189,248,.1); }
+  .acct-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; background: #1e293b; }
+  .grp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 10px; background: rgba(8,13,26,.65); border: 1px solid var(--border); margin-bottom: 8px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .mt8 { margin-top: 8px; }
   .mt12 { margin-top: 12px; }
@@ -90,10 +102,16 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
   .feed-item { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12px; padding: 6px 9px; border-bottom: 1px solid rgba(35,48,82,.55); display: flex; gap: 8px; }
   .toast { position: fixed; right: 20px; bottom: 20px; background: #14223d; border: 1px solid var(--accent); color: #fff; padding: 10px 16px; border-radius: 9px; font-size: 13px; box-shadow: 0 10px 30px rgba(0,0,0,.45); opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 99; }
   .toast.show { opacity: 1; }
-  @media (max-width: 900px) {
-    .shell { grid-template-columns: 1fr; }
-    .sidebar { display: none; }
+  @media (max-width: 960px) {
+    .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; height: 100vh; }
+    .sidebar { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
+    .brand { padding: 0 8px 0 0; border-bottom: 0; margin-bottom: 0; }
+    .brand-sub { display: none; }
+    .nav-btn { width: auto; padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+    .side-footer { margin-top: 0; padding-top: 0; border-top: 0; flex-direction: row; flex-wrap: wrap; margin-left: auto; gap: 6px; }
+    .topbar { flex-wrap: wrap; padding: 10px 14px; }
     .trace-layout { grid-template-columns: 1fr; }
+    #tab-persona .grid2 { grid-template-columns: 1fr !important; }
   }
 </style>
 </head>
@@ -108,10 +126,11 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
       </div>
     </div>
     <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">📊 总览与实时事件</button>
+    <button class="nav-btn" data-tab="qqlogin" onclick="switchTab('qqlogin')">🐧 QQ 账号与登录</button>
     <button class="nav-btn" data-tab="traces" onclick="switchTab('traces')">🧠 思考过程与上下文</button>
     <button class="nav-btn" data-tab="memory" onclick="switchTab('memory')">🗂️ 四层记忆管理</button>
     <button class="nav-btn" data-tab="persona" onclick="switchTab('persona')">✨ 人格设定工作室</button>
-    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ 模型与系统配置</button>
+    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ QQ 与系统配置</button>
     <button class="nav-btn" data-tab="simulator" onclick="switchTab('simulator')">🧪 上下文沙盒调试</button>
 
     <div class="side-footer">
@@ -130,6 +149,8 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
         <button class="btn sec" onclick="refreshAll()">刷新数据</button>
       </div>
       <div class="row">
+        <button class="btn sec" onclick="switchTab('qqlogin')">🐧 扫码登录</button>
+        <button class="btn sec" onclick="switchTab('settings')">⚙️ QQ 与配置</button>
         <button class="btn sec" onclick="runConsolidate()">🌙 立即睡眠整理记忆</button>
         <button class="btn" onclick="switchTab('persona')">✏️ 编辑人格</button>
       </div>
@@ -140,7 +161,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
       <section class="tab active" id="tab-overview">
         <div class="kpi-grid">
           <div class="kpi"><div class="v" id="kTurns">-</div><div class="l">累计模型回合</div></div>
-          <div class="kpi"><div class="v" id="kAvgTok">-</div><div class="l">平均输入 Token</div></div>
+          <div class="kpi"><div class="v" id="kAvgTok">-</div><div class="l">平均新增输入 Token</div></div>
           <div class="kpi"><div class="v" id="kCachePct">-</div><div class="l">前缀缓存命中率</div></div>
           <div class="kpi"><div class="v" id="kMsgs">-</div><div class="l">归档消息 / 待整理</div></div>
           <div class="kpi"><div class="v" id="kFacts">-</div><div class="l">有效事实 / 历史替代</div></div>
@@ -157,6 +178,42 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
           <div class="card">
             <h3>连接与运行态诊断</h3>
             <pre class="code" id="statusJson" style="max-height:330px">加载中...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 1B: NATIVE MACOS HEADLESS NTQQ LOGIN -->
+      <section class="tab" id="tab-qqlogin">
+        <div class="grid2">
+          <div class="card" style="text-align:center">
+            <h3>
+              <span>🐧 原生 macOS 无头 QQ 扫码登录</span>
+              <span class="tag teal" id="ntqqStateTag">检测中...</span>
+            </h3>
+            <div class="muted" id="ntqqStateText">零 Docker · 免云端签名服 · 免审核直连腾讯 MSF</div>
+            <div class="qr-frame" id="ntqqQrFrame">
+              <div class="muted" style="color:#475569; padding:12px">点击下方「获取 / 刷新二维码」即可生成登录码</div>
+            </div>
+            <div class="muted" id="ntqqQrMeta" style="min-height:18px"></div>
+            <div class="row" style="justify-content:center; margin-top:10px">
+              <button class="btn" onclick="ntqqGetQr()">🔄 获取 / 刷新二维码</button>
+              <button class="btn sec" onclick="ntqqAction('/api/ntqq/restart')">🔁 重启内核</button>
+              <button class="btn danger" onclick="ntqqAction('/api/ntqq/stop')">⏹ 停止内核</button>
+            </div>
+            <div id="ntqqQuickList" class="row" style="justify-content:center; margin-top:14px"></div>
+          </div>
+
+          <div class="card">
+            <h3>
+              <span>📡 运行态 &amp; 已加入群一键白名单</span>
+              <button class="btn sec" onclick="ntqqRefresh()">刷新状态</button>
+            </h3>
+            <div id="ntqqProfileBox" class="muted" style="margin-bottom:10px">尚未登录</div>
+            <div id="ntqqGroupsBox" style="max-height:220px; overflow:auto; margin-bottom:12px">
+              <div class="muted">扫码上线后自动拉取已加入 QQ 群列表，可一键加入白名单。</div>
+            </div>
+            <h3 style="margin-top:12px"><span>🪵 NTQQ 内核日志</span></h3>
+            <pre class="code" id="ntqqLogsBox" style="max-height:180px">等待日志...</pre>
           </div>
         </div>
       </section>
@@ -247,6 +304,35 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
         </div>
 
         <div class="card">
+          <h3>
+            <span>💖 好感度与关系状态 (Affinity · 0-100)</span>
+            <span class="muted">AI 对话时自动小幅更新 (±5)，支持手动调整关系标签与分值</span>
+          </h3>
+          <div class="row" style="margin-bottom:10px">
+            <input id="affUserId" placeholder="QQ号" style="width:120px" />
+            <input id="affDisplayName" placeholder="昵称(可选)" style="width:120px" />
+            <input id="affRelation" placeholder="关系标签(如好友/搭档)" style="width:170px" />
+            <input id="affMood" placeholder="当前情绪(如开心)" style="width:120px" />
+            <input id="affScore" type="number" min="0" max="100" placeholder="分数" style="width:90px" />
+            <button class="btn" onclick="saveAffinityForm()">保存设定</button>
+          </div>
+          <div id="affinityGrid" class="grid2"></div>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span>🗣️ 群黑话与圈内梗词典 (Group Slang)</span>
+            <span class="muted">按文本命中自动按需注入，不占用常驻 Token</span>
+          </h3>
+          <div class="row" style="margin-bottom:10px">
+            <input id="slangTerm" placeholder="黑话 / 简称（如：开黑、约饭）" style="width:200px" />
+            <input id="slangMeaning" placeholder="释义与用法说明..." style="flex:1" />
+            <button class="btn" onclick="submitSlang()">+ 新增黑话</button>
+          </div>
+          <div id="slangContainer" class="grid2"></div>
+        </div>
+
+        <div class="card">
           <h3>群友画像卡 (仅对当前活跃发言者按需注入，节省 Token)</h3>
           <div id="membersGrid" class="grid2"></div>
         </div>
@@ -276,15 +362,105 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
 
       <!-- TAB 5: SETTINGS & MODEL -->
       <section class="tab" id="tab-settings">
+        <div class="card">
+          <h3>
+            <span>🐧 原生 NTQQ 协议引擎 &amp; 桌面操控 (Computer Use) 实时自检</span>
+            <div class="row">
+              <button class="btn sec" onclick="refreshCuaHealth()">🔄 重新自检</button>
+            </div>
+          </h3>
+          <div class="grid2">
+            <div>
+              <div class="row">
+                <div style="flex:1">
+                  <label class="muted">OneBot 传输模式</label>
+                  <select id="cfgTransport" class="mt8">
+                    <option value="reverse-ws">reverse-ws（推荐 · 内置原生无头 NTQQ 引擎）</option>
+                    <option value="auto">auto（macOS 自动反向 WS，Win 自动 SnowLuma）</option>
+                    <option value="forward-ws">forward-ws（Windows SnowLuma 正向 WS+HTTP）</option>
+                    <option value="both">both（同时启用）</option>
+                  </select>
+                </div>
+                <div style="width:120px">
+                  <label class="muted">反向 WS 端口</label>
+                  <input id="cfgReverseWsPort" type="number" min="1024" max="65535" class="mt8" />
+                </div>
+              </div>
+              <div class="row mt12">
+                <div style="flex:1">
+                  <label class="muted">反向 WS 路径</label>
+                  <input id="cfgReverseWsPath" class="mt8" placeholder="/onebot/v11/ws" />
+                </div>
+              </div>
+              <div class="row mt12">
+                <button class="btn sec" onclick="switchTab('qqlogin')">🐧 前往「QQ 扫码登录」面板</button>
+                <button class="btn sec" onclick="ntqqAction('/api/ntqq/restart')">🔁 重启 NTQQ 内核</button>
+              </div>
+            </div>
+            <div>
+              <div class="muted" style="margin-bottom:8px">桌面无障碍操控权限 &amp; 息屏防休眠状态</div>
+              <div class="row" style="flex-wrap:wrap; gap:8px">
+                <span class="tag" id="tagCuaAx">辅助功能: 检测中...</span>
+                <span class="tag" id="tagCuaScreen">录屏权限: 检测中...</span>
+                <span class="tag" id="tagKeepAwake">防息屏保活: 未启用</span>
+                <span class="tag" id="tagScreenLock">锁屏状态: 未知</span>
+              </div>
+              <div class="muted mt12" id="cuaHealthHint" style="line-height:1.65">
+                内置原生 NTQQ 引擎直连本机反向 WS，无需第三方签名服或 Docker。开启防息屏保活后，将物理屏幕亮度调至 0 也可保持窗口服务器活跃以执行桌面操控。
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="grid2">
           <div class="card">
-            <h3>模型与思考强度 (低幻觉推荐配置)</h3>
-            <label class="muted">聊天主模型 (推荐 gemini-helium-high：低幻觉与响应速度最佳平衡)</label>
+            <h3>🛡️ QQ 白名单、称呼与安全限流</h3>
+            <label class="muted">允许群白名单（英文逗号分隔，留空拒绝所有群）</label>
+            <input id="cfgAllowGroups" class="mt8" placeholder="例如: 123456789, 987654321" />
+            <label class="muted mt12" style="display:block">允许私聊白名单（英文逗号分隔）</label>
+            <input id="cfgAllowPrivate" class="mt8" placeholder="留空则不接私聊" />
+            <div class="row mt12">
+              <div style="flex:1">
+                <label class="muted">管理员 QQ (ownerQQ)</label>
+                <input id="cfgOwnerQQ" class="mt8" placeholder="你的管理员 QQ 号" />
+              </div>
+              <div style="flex:1">
+                <label class="muted">机器人称呼关键词（逗号分隔）</label>
+                <input id="cfgBotNames" class="mt8" placeholder="被叫名字时触发回复" />
+              </div>
+            </div>
+            <div class="row mt12">
+              <div style="flex:1">
+                <label class="muted">每小时最大唤醒次数</label>
+                <input id="cfgMaxWakesHr" type="number" min="1" max="200" class="mt8" />
+              </div>
+              <div style="flex:1">
+                <label class="muted">每分钟最大发送条数</label>
+                <input id="cfgMaxSendsMin" type="number" min="1" max="30" class="mt8" />
+              </div>
+              <div style="flex:1">
+                <label class="muted">活跃跟聊概率 (0~1)</label>
+                <input id="cfgActiveProb" type="number" step="0.05" min="0" max="1" class="mt8" />
+              </div>
+              <div style="flex:1">
+                <label class="muted">闲聊插话概率 (0~1)</label>
+                <input id="cfgAmbientProb" type="number" step="0.05" min="0" max="1" class="mt8" />
+              </div>
+            </div>
+            <div class="row mt12">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgPersonaDriven" type="checkbox" style="width:auto" /> 按人格自动调节活跃度</label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgProactive" type="checkbox" style="width:auto" /> 允许安静时主动搭话</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>🧠 模型与思考强度</h3>
+            <label class="muted">聊天主模型 (推荐 gemini-helium-low：极速回复 · 也可按需调高思考强度)</label>
             <select id="cfgChatModel" class="mt8">
-              <option value="gemini-helium-high">gemini-helium-high（推荐 · 高思考低幻觉）</option>
-              <option value="gemini-helium-medium">gemini-helium-medium（更快 · 中等思考）</option>
+              <option value="gemini-helium-low">gemini-helium-low（推荐 · 极速低思考）</option>
+              <option value="gemini-helium-medium">gemini-helium-medium（均衡 · 中等思考）</option>
+              <option value="gemini-helium-high">gemini-helium-high（深度 · 高思考低幻觉）</option>
               <option value="gemini-helium-xhigh">gemini-helium-xhigh（极限推理 · 耗时与Token更高）</option>
-              <option value="gemini-helium-low">gemini-helium-low（极速 · 低思考）</option>
               <option value="gemini-4-carbon-high">gemini-4-carbon-high</option>
               <option value="gemini-4-neon-high">gemini-4-neon-high</option>
               <option value="flash">flash（别名）</option>
@@ -303,53 +479,24 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
                 <label class="muted">单 Episode 最大复用轮数</label>
                 <input id="cfgMaxEpTurns" type="number" min="1" max="20" class="mt8" />
               </div>
-              <div style="flex:1">
-                <label class="muted">OneBot 传输模式</label>
-                <select id="cfgTransport" class="mt8">
-                  <option value="auto">auto（macOS 自动反向 WS，Win 自动 SnowLuma）</option>
-                  <option value="reverse-ws">reverse-ws（macOS 原生 Lagrange.OneBot / NapCat）</option>
-                  <option value="forward-ws">forward-ws（Windows SnowLuma 正向 WS+HTTP）</option>
-                  <option value="both">both（同时启用）</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3>白名单、社交防抖与安全限流</h3>
-            <label class="muted">允许群白名单（英文逗号分隔，留空拒绝所有群）</label>
-            <input id="cfgAllowGroups" class="mt8" placeholder="例如: 123456789" />
-            <label class="muted mt12" style="display:block">允许私聊白名单（英文逗号分隔）</label>
-            <input id="cfgAllowPrivate" class="mt8" placeholder="留空则不接私聊" />
-            <div class="row mt12">
-              <div style="flex:1">
-                <label class="muted">管理员 QQ (ownerQQ)</label>
-                <input id="cfgOwnerQQ" class="mt8" />
-              </div>
-              <div style="flex:1">
-                <label class="muted">机器人称呼关键词（逗号分隔）</label>
-                <input id="cfgBotNames" class="mt8" placeholder="用于被叫名字时唤醒" />
-              </div>
             </div>
             <div class="row mt12">
-              <div style="flex:1">
-                <label class="muted">每小时最大唤醒次数</label>
-                <input id="cfgMaxWakesHr" type="number" min="1" max="200" class="mt8" />
-              </div>
-              <div style="flex:1">
-                <label class="muted">每分钟最大发送条数</label>
-                <input id="cfgMaxSendsMin" type="number" min="1" max="30" class="mt8" />
-              </div>
-              <div style="flex:1">
-                <label class="muted">活跃跟聊概率 (0~1)</label>
-                <input id="cfgActiveProb" type="number" step="0.05" min="0" max="1" class="mt8" />
-              </div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgAllowWebSearch" type="checkbox" style="width:auto" /> 允许联网搜索 (search_web)</label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgAllowBrowser" type="checkbox" style="width:auto" /> 允许浏览器访问 (browser)</label>
             </div>
+            <div class="row mt8">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgAllowComputerUse" type="checkbox" style="width:auto" /> 允许桌面无障碍操控 (Computer Use)</label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgCuaOwnerGroupAt" type="checkbox" style="width:auto" /> 允许管理员群内 @机器人 触发</label>
+            </div>
+            <div class="row mt8">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgKeepDisplayAwake" type="checkbox" style="width:auto" /> 防息屏保活（物理屏幕 0 亮度常黑时不进入系统休眠/自动锁屏）</label>
+            </div>
+            <div class="muted mt8">开启桌面操控后仅对管理员私聊（及可选群内管理员 @机器人）生效，且需在 macOS「隐私与安全性」为 Antigravity / MacCuaHelper 开启辅助功能与录屏权限。</div>
           </div>
         </div>
         <div class="row">
-          <button class="btn" onclick="saveSettings()">💾 保存配置并热重载</button>
-          <span class="muted">修改白名单、模型、称呼和限流立即热生效；修改 OneBot 端口/传输模式需重启 Sidecar。</span>
+          <button class="btn" onclick="saveSettings()">💾 保存配置并热生效</button>
+          <span class="muted">修改白名单、管理员 QQ、模型、称呼、限流与防息屏保活立即热生效；修改反向 WS 端口或路径后重启网关与 NTQQ 内核生效。</span>
         </div>
       </section>
 
@@ -402,10 +549,117 @@ function fmtTime(ms) {
 function switchTab(name) {
   document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + name));
+  if (name === 'qqlogin') ntqqRefresh();
   if (name === 'traces') loadTraces();
   if (name === 'memory') loadMemoryTab();
   if (name === 'persona') loadPersonaTab();
   if (name === 'settings') loadSettingsTab();
+}
+
+const NTQQ_DIRECT = 'http://127.0.0.1:3191';
+let ntqqAllowGroups = [];
+async function ntqqApi(path, opts = {}) {
+  try {
+    const res = await fetch(path, {
+      ...opts,
+      headers: { 'content-type': 'application/json', 'x-qq-control-token': token, ...(opts.headers || {}) }
+    });
+    if (res.status !== 404) return await res.json();
+  } catch {}
+  const res2 = await fetch(NTQQ_DIRECT + path, {
+    ...opts,
+    headers: { 'content-type': 'application/json', 'x-qq-control-token': token, ...(opts.headers || {}) }
+  });
+  return res2.json();
+}
+function renderNtqq(st) {
+  if (!st || typeof st !== 'object') return;
+  const tag = document.getElementById('ntqqStateTag');
+  if (!tag) return;
+  const map = {
+    online: ['teal', '已在线'],
+    qr_ready: ['amber', '待扫码'],
+    qr_scanned: ['amber', '已扫码待确认'],
+    logging_in: ['amber', '登录中'],
+    session_init: ['amber', '初始化会话'],
+    error: ['rose', '异常'],
+    unavailable: ['rose', '未找到 QQ.app']
+  };
+  const pair = map[st.state] || ['', st.state || '未知'];
+  tag.className = 'tag ' + pair[0];
+  tag.textContent = pair[1];
+  document.getElementById('ntqqStateText').textContent = st.stateText || '';
+
+  const frame = document.getElementById('ntqqQrFrame');
+  const meta = document.getElementById('ntqqQrMeta');
+  if (st.state === 'online' && st.selfUin) {
+    frame.innerHTML = '<div style="color:#0f172a;text-align:center"><img src="' + esc(st.avatarUrl || '') + '" style="width:92px;height:92px;border-radius:50%;margin-bottom:8px" /><div style="font-weight:700;font-size:15px">' + esc(st.selfNick || st.selfUin) + '</div><div style="font-size:12px;color:#475569">QQ ' + esc(st.selfUin) + '</div></div>';
+    meta.textContent = st.reverseWsConnected ? '🟢 OneBot 反向 WS 已连接 ' + (st.reverseWsUrl || '') : '⏳ 正在连接反向 WS ' + (st.reverseWsUrl || '');
+  } else if (st.qr && st.qr.pngDataUrl) {
+    frame.innerHTML = '<img src="' + esc(st.qr.pngDataUrl) + '" alt="QQ Login QR" />';
+    const left = Math.max(0, Math.round(((st.qr.expireAtMs || 0) - Date.now()) / 1000));
+    meta.textContent = '二维码有效剩余约 ' + left + ' 秒 · 扫码后自动连接 ' + (st.reverseWsUrl || '');
+  } else {
+    frame.innerHTML = '<div class="muted" style="color:#475569;padding:12px">' + esc(st.stateText || '点击下方按钮生成二维码') + '</div>';
+    meta.textContent = st.lastError || '';
+  }
+
+  const qBox = document.getElementById('ntqqQuickList');
+  const accts = st.quickLoginAccounts || [];
+  qBox.innerHTML = accts.length === 0 ? '' : '<span class="muted">快速登录：</span>' + accts.map((a) =>
+    '<button class="acct-pill" onclick="ntqqQuickLogin(\\'' + esc(a.uin) + '\\')"><img class="acct-avatar" src="' + esc(a.faceUrl || '') + '" /><span>' + esc(a.nickName || a.uin) + ' (' + esc(a.uin) + ')</span></button>'
+  ).join('');
+
+  document.getElementById('ntqqProfileBox').textContent = 'QQ.app ' + (st.qqVersion || '-') + ' · PID ' + (st.pid || '-') + ' · RSS ' + (st.rssMb || 0) + ' MB · 反向WS: ' + (st.reverseWsConnected ? '已连' : '未连');
+  const gBox = document.getElementById('ntqqGroupsBox');
+  const groups = st.groups || [];
+  gBox.innerHTML = groups.length === 0
+    ? '<div class="muted">扫码上线后自动拉取已加入 QQ 群列表，可一键加入白名单。</div>'
+    : groups.map((g) => {
+        const enabled = ntqqAllowGroups.includes(String(g.groupId));
+        return '<div class="grp-row"><div><strong>' + esc(g.groupName || g.groupId) + '</strong> <span class="muted">(' + esc(g.groupId) + ' · ' + (g.memberCount || 0) + '人)</span></div><button class="btn ' + (enabled ? 'sec' : '') + '" onclick="ntqqToggleGroup(\\'' + esc(g.groupId) + '\\')">' + (enabled ? '✓ 已在白名单' : '+ 加入白名单') + '</button></div>';
+      }).join('');
+
+  const logs = st.logs || [];
+  document.getElementById('ntqqLogsBox').textContent = logs.slice(-40).map((l) => '[' + new Date(l.tsMs || Date.now()).toLocaleTimeString('zh-CN', { hour12: false }) + '] ' + (l.level || 'info').toUpperCase() + ': ' + l.message).join('\\n') || '等待日志...';
+}
+async function ntqqRefresh() {
+  try {
+    const cfgRes = await api('/api/config');
+    if (cfgRes?.ok) ntqqAllowGroups = (cfgRes.config?.allow?.groups || []).map(String);
+    const st = await ntqqApi('/api/ntqq/status');
+    renderNtqq(st);
+  } catch (e) {
+    document.getElementById('ntqqStateText').textContent = '无法连接 127.0.0.1:3191 原生 NTQQ 守护进程';
+  }
+}
+async function ntqqGetQr() {
+  toast('正在请求腾讯登录二维码...');
+  const st = await ntqqApi('/api/ntqq/qrcode', { method: 'POST' });
+  renderNtqq(st);
+}
+async function ntqqAction(path) {
+  const st = await ntqqApi(path, { method: 'POST' });
+  renderNtqq(st);
+  toast(st.stateText || '操作已完成');
+}
+async function ntqqQuickLogin(uin) {
+  const st = await ntqqApi('/api/ntqq/quick-login', { method: 'POST', body: JSON.stringify({ uin }) });
+  renderNtqq(st);
+  toast('正在快速登录 ' + uin);
+}
+async function ntqqToggleGroup(groupId) {
+  const id = String(groupId);
+  const next = ntqqAllowGroups.includes(id)
+    ? ntqqAllowGroups.filter((x) => x !== id)
+    : [...ntqqAllowGroups, id];
+  const r = await api('/api/config', { method: 'POST', body: JSON.stringify({ allow: { groups: next } }) });
+  if (r?.ok) {
+    ntqqAllowGroups = next;
+    toast(next.includes(id) ? '已加入群白名单: ' + id : '已移出群白名单: ' + id);
+    ntqqRefresh();
+    refreshAll();
+  }
 }
 
 async function refreshAll() {
@@ -428,8 +682,13 @@ async function refreshAll() {
   const t = mem.telemetry || {};
   document.getElementById('kTurns').textContent = t.turns ?? 0;
   document.getElementById('kAvgTok').textContent = t.avgPromptTokensEst ?? 0;
-  const pct = t.totalPromptTokensEst > 0 ? Math.round((t.totalCachedTokensEst / t.totalPromptTokensEst) * 100) + '%' : '0%';
-  document.getElementById('kCachePct').textContent = pct;
+  const uncachedTot = Number(t.totalPromptTokensEst || 0);
+  const cachedTot = Number(t.totalCachedTokensEst || 0);
+  const ctxTot = uncachedTot + cachedTot;
+  const pctVal = Number.isFinite(Number(t.cacheHitRatePct))
+    ? Math.min(100, Math.max(0, Math.round(Number(t.cacheHitRatePct))))
+    : (ctxTot > 0 ? Math.min(100, Math.max(0, Math.round((cachedTot / ctxTot) * 100))) : 0);
+  document.getElementById('kCachePct').textContent = pctVal + '%';
   document.getElementById('kMsgs').textContent = (mem.messages?.total ?? 0) + ' / ' + (mem.messages?.unconsolidated ?? 0);
   document.getElementById('kFacts').textContent = (mem.memories?.valid ?? 0) + ' / ' + (mem.memories?.historical ?? 0);
   document.getElementById('kMembers').textContent = (mem.members?.profiled ?? 0) + ' / ' + (mem.members?.seen ?? 0);
@@ -453,13 +712,14 @@ async function loadTraces() {
     return;
   }
   box.innerHTML = list.map((tr) => {
-    const tok = tr.actualInputTokens ?? tr.estPromptTokens;
-    const cache = tr.actualCacheReadTokens ?? tr.estCachedTokens;
-    const cPct = tok > 0 ? Math.round((cache / tok) * 100) : 0;
+    const tok = Number(tr.actualInputTokens ?? tr.estPromptTokens ?? 0);
+    const cache = Number(tr.actualCacheReadTokens ?? tr.estCachedTokens ?? 0);
+    const denom = tok + cache;
+    const cPct = denom > 0 ? Math.min(100, Math.max(0, Math.round((cache / denom) * 100))) : 0;
     return '<div class="trace-item ' + (tr.id === activeTraceId ? 'active' : '') + '" onclick="openTrace(\\'' + esc(tr.id) + '\\')">' +
       '<div class="trace-meta"><span><span class="tag ' + (tr.kind === 'consolidate' ? 'amber' : 'teal') + '">' + esc(tr.kind) + '</span> #' + tr.turnIndex + (tr.reusedEpisode ? ' · DELTA' : ' · NEW') + '</span><span>' + esc(fmtTime(tr.tsMs)) + '</span></div>' +
       '<div class="trace-title">' + esc(tr.triggerSummary || tr.chatKey) + '</div>' +
-      '<div class="trace-meta mt8"><span>' + esc(tr.model) + '</span><span>' + tok + ' tok (cache ' + cPct + '%) · ' + tr.thinkingCount + ' 思考</span></div>' +
+      '<div class="trace-meta mt8"><span>' + esc(tr.model) + '</span><span>in:' + tok + ' + cache:' + cache + ' (' + cPct + '%) · ' + tr.thinkingCount + ' 思考</span></div>' +
     '</div>';
   }).join('');
   if (!activeTraceId && list[0]) openTrace(list[0].id);
@@ -471,8 +731,10 @@ async function openTrace(id) {
   const res = await api('/api/traces/' + encodeURIComponent(id));
   if (!res.ok || !res.trace) return;
   const tr = res.trace;
-  const tokIn = tr.actualInputTokens ?? tr.estPromptTokens;
-  const tokCache = tr.actualCacheReadTokens ?? tr.estCachedTokens;
+  const tokIn = Number(tr.actualInputTokens ?? tr.estPromptTokens ?? 0);
+  const tokCache = Number(tr.actualCacheReadTokens ?? tr.estCachedTokens ?? 0);
+  const detailDenom = tokIn + tokCache;
+  const detailPct = detailDenom > 0 ? Math.min(100, Math.max(0, Math.round((tokCache / detailDenom) * 100))) : 0;
   const tokOut = tr.actualOutputTokens ?? '-';
   const isReal = tr.actualInputTokens != null;
   const colors = ['#38bdf8', '#818cf8', '#2dd4bf', '#fbbf24', '#4ade80', '#fb7185'];
@@ -502,8 +764,8 @@ async function openTrace(id) {
       '<div class="muted">' + esc(fmtTime(tr.tsMs)) + ' · 耗时 ' + tr.latencyMs + 'ms</div>' +
     '</div>' +
     '<div class="kpi-grid" style="margin-bottom:10px">' +
-      '<div class="kpi"><div class="v">' + tokIn + '</div><div class="l">' + (isReal ? '真实输入 Token' : '估算输入 Token') + '</div></div>' +
-      '<div class="kpi"><div class="v">' + tokCache + '</div><div class="l">' + (isReal ? '真实缓存命中' : '估算缓存前缀') + '</div></div>' +
+      '<div class="kpi"><div class="v">' + tokIn + '</div><div class="l">' + (isReal ? '新增输入 Token (未缓存)' : '估算新增输入 Token') + '</div></div>' +
+      '<div class="kpi"><div class="v">' + tokCache + ' (' + detailPct + '%)</div><div class="l">' + (isReal ? '前缀缓存命中' : '估算缓存前缀') + '</div></div>' +
       '<div class="kpi"><div class="v">' + tokOut + '</div><div class="l">输出 Token</div></div>' +
       '<div class="kpi"><div class="v">' + (tr.conversationId ? tr.conversationId.slice(0, 8) : '-') + '</div><div class="l">Antigravity 会话 ID</div></div>' +
     '</div>' +
@@ -555,6 +817,49 @@ async function loadMemoryTab() {
           '<div class="mt8">' + esc(f.content) + '</div>' +
         '</div>'
       ).join('');
+
+  const affinities = data.affinities || [];
+  document.getElementById('affinityGrid').innerHTML = affinities.length === 0
+    ? '<div class="muted">暂无好感度记录。</div>'
+    : affinities.map((a) => {
+        const sc = Number(a.score ?? 50);
+        const pct = Math.max(0, Math.min(100, sc));
+        return '<div class="member-card">' +
+          '<div class="row" style="justify-content:space-between">' +
+            '<strong>' + esc(a.displayName || '成员') + ' <span class="muted">(u' + esc(a.userId) + ')</span></strong>' +
+            '<div class="row" style="gap:6px">' +
+              '<span class="tag">' + esc(a.stage || '亲近') + '</span>' +
+              (a.relationLabel ? '<span class="tag">' + esc(a.relationLabel) + '</span>' : '') +
+              '<span class="tag">情绪:' + esc(a.mood || '平静') + '</span>' +
+              '<strong>' + Math.round(sc) + '/100</strong>' +
+            '</div>' +
+          '</div>' +
+          '<div class="bar mt8"><div style="width:' + pct + '%"></div></div>' +
+          '<div class="row mt8" style="justify-content:space-between">' +
+            '<span class="muted">互动 ' + (a.interactionCount || 0) + ' 次' + (a.lastReason ? ' · ' + esc(a.lastReason) : '') + '</span>' +
+            '<div class="row" style="gap:6px">' +
+              '<button class="btn sec" onclick="adjustAffinity(\\'' + esc(a.userId) + '\\', -5)">-5</button>' +
+              '<button class="btn sec" onclick="adjustAffinity(\\'' + esc(a.userId) + '\\', 5)">+5</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+  const slangList = data.slang || [];
+  const slangBox = document.getElementById('slangContainer');
+  if (slangBox) {
+    slangBox.innerHTML = slangList.length === 0
+      ? '<div class="muted">暂无群黑话记录。</div>'
+      : slangList.map((s) =>
+          '<div class="fact-row">' +
+            '<div class="row" style="justify-content:space-between">' +
+              '<strong>' + esc(s.term) + '</strong>' +
+              '<button class="btn danger" onclick="deleteSlangItem(\\'' + esc(s.term) + '\\')">删除</button>' +
+            '</div>' +
+            '<div class="muted mt8">' + esc(s.meaning || '') + '</div>' +
+          '</div>'
+        ).join('');
+  }
 
   const members = data.members || [];
   document.getElementById('membersGrid').innerHTML = members.length === 0
@@ -614,6 +919,55 @@ async function saveMemberCard(userId, displayName) {
   toast(r.ok ? '已更新群友画像' : '保存失败: ' + (r.message || r.error));
   loadMemoryTab();
 }
+async function adjustAffinity(userId, delta) {
+  const r = await api('/api/memory/mutate', {
+    method: 'POST',
+    body: JSON.stringify({ chat_key: getChatKey(), action: 'set_affinity', user_id: userId, delta, reason: 'WebUI 快捷调整' })
+  });
+  toast(r.ok ? '已调整好感度 (' + (delta > 0 ? '+' : '') + delta + ')' : '调整失败: ' + (r.error || ''));
+  loadMemoryTab();
+}
+async function saveAffinityForm() {
+  const userId = document.getElementById('affUserId').value.trim();
+  if (!userId) return toast('请先输入 QQ 号');
+  const scoreRaw = document.getElementById('affScore').value.trim();
+  const payload = {
+    chat_key: getChatKey(),
+    action: 'set_affinity',
+    user_id: userId,
+    display_name: document.getElementById('affDisplayName').value.trim() || undefined,
+    relation_label: document.getElementById('affRelation').value.trim() || undefined,
+    mood: document.getElementById('affMood').value.trim() || undefined,
+    set_score: scoreRaw !== '' ? Number(scoreRaw) : undefined,
+    reason: 'WebUI 手动设定'
+  };
+  const r = await api('/api/memory/mutate', { method: 'POST', body: JSON.stringify(payload) });
+  toast(r.ok ? '已保存好感度设定' : '保存失败: ' + (r.error || ''));
+  loadMemoryTab();
+}
+async function submitSlang() {
+  const term = document.getElementById('slangTerm').value.trim();
+  const meaning = document.getElementById('slangMeaning').value.trim();
+  if (!term || !meaning) return toast('请填写黑话词条和释义');
+  const r = await api('/api/memory/mutate', {
+    method: 'POST',
+    body: JSON.stringify({ chat_key: getChatKey(), action: 'upsert_slang', term, meaning })
+  });
+  toast(r.ok ? '已保存黑话: ' + term : '保存失败: ' + (r.error || ''));
+  if (r.ok) {
+    document.getElementById('slangTerm').value = '';
+    document.getElementById('slangMeaning').value = '';
+    loadMemoryTab();
+  }
+}
+async function deleteSlangItem(term) {
+  const r = await api('/api/memory/mutate', {
+    method: 'POST',
+    body: JSON.stringify({ chat_key: getChatKey(), action: 'delete_slang', term })
+  });
+  toast(r.ok ? '已删除黑话: ' + term : '删除失败');
+  loadMemoryTab();
+}
 async function doRecall() {
   const r = await api('/api/memory/recall', {
     method: 'POST',
@@ -667,24 +1021,75 @@ async function restorePersona(name) {
   }
 }
 
+async function refreshCuaHealth() {
+  const axTag = document.getElementById('tagCuaAx');
+  const scrTag = document.getElementById('tagCuaScreen');
+  const kaTag = document.getElementById('tagKeepAwake');
+  const lkTag = document.getElementById('tagScreenLock');
+  const hint = document.getElementById('cuaHealthHint');
+  if (!axTag) return;
+  try {
+    const res = await fetch('/api/cua/status?force=1', {
+      headers: { 'content-type': 'application/json', 'x-qq-control-token': token }
+    });
+    if (!res.ok) {
+      axTag.className = 'tag amber';
+      axTag.textContent = '辅助功能: 自检失败';
+      return;
+    }
+    const d = await res.json();
+    const hs = d?.helperStatus || {};
+    const axOk = hs?.permissions?.accessibility === true;
+    const scrOk = hs?.permissions?.screenRecording === true;
+    const locked = hs?.display?.screenLocked === true;
+    const asleep = hs?.display?.asleep === true;
+    const kaActive = d?.keepAwakeActive === true;
+    axTag.className = 'tag ' + (axOk ? 'teal' : 'rose');
+    axTag.textContent = '辅助功能: ' + (axOk ? '已授权' : (d.helperInstalled ? '未授权' : '未安装 Helper'));
+    scrTag.className = 'tag ' + (scrOk ? 'teal' : 'rose');
+    scrTag.textContent = '录屏权限: ' + (scrOk ? '已授权' : (d.helperInstalled ? '未授权' : '未安装 Helper'));
+    kaTag.className = 'tag ' + (kaActive ? 'teal' : (d?.keepDisplayAwake ? 'amber' : ''));
+    kaTag.textContent = '防息屏保活: ' + (kaActive ? ('运行中 PID ' + (d.keepAwakePid || '')) : (d?.keepDisplayAwake ? '待启动' : '未启用'));
+    lkTag.className = 'tag ' + (locked ? 'rose' : (asleep ? 'amber' : 'teal'));
+    lkTag.textContent = '锁屏状态: ' + (locked ? '已锁屏 (CUA 不可用)' : (asleep ? '显示休眠 (将自动唤醒)' : '桌面已解锁'));
+    if (hint && hs?.error) hint.textContent = 'CUA 自检提示: ' + hs.error;
+  } catch {
+    axTag.className = 'tag amber';
+    axTag.textContent = '辅助功能: 自检暂不可用';
+  }
+}
+
 async function loadSettingsTab() {
   const r = await api('/api/config');
   if (!r.ok) return;
   const c = r.config;
-  document.getElementById('cfgChatModel').value = c.runtime?.model || 'gemini-helium-high';
+  document.getElementById('cfgChatModel').value = c.runtime?.model || 'gemini-helium-low';
   document.getElementById('cfgConsModel').value = c.runtime?.consolidatorModel || 'gemini-helium-medium';
   document.getElementById('cfgMaxEpTurns').value = c.runtime?.maxEpisodeTurns ?? 6;
-  document.getElementById('cfgTransport').value = c.onebot?.transport || 'auto';
+  document.getElementById('cfgAllowWebSearch').checked = c.runtime?.allowWebSearch !== false;
+  document.getElementById('cfgAllowBrowser').checked = c.runtime?.allowBrowser !== false;
+  document.getElementById('cfgAllowComputerUse').checked = c.runtime?.allowComputerUse === true;
+  document.getElementById('cfgCuaOwnerGroupAt').checked = c.runtime?.computerUseAllowOwnerGroupAt !== false;
+  document.getElementById('cfgKeepDisplayAwake').checked = c.runtime?.keepDisplayAwake === true;
+  document.getElementById('cfgTransport').value = c.onebot?.transport || 'reverse-ws';
+  document.getElementById('cfgReverseWsPort').value = c.onebot?.reverseWs?.port ?? 3021;
+  document.getElementById('cfgReverseWsPath').value = c.onebot?.reverseWs?.path || '/onebot/v11/ws';
   document.getElementById('cfgAllowGroups').value = (c.allow?.groups || []).join(', ');
   document.getElementById('cfgAllowPrivate').value = (c.allow?.private || []).join(', ');
   document.getElementById('cfgOwnerQQ').value = c.ownerQQ || '';
   document.getElementById('cfgBotNames').value = (c.botNames || []).join(', ');
-  document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 12;
-  document.getElementById('cfgMaxSendsMin').value = c.social?.rateLimit?.maxSendsPerMinute ?? 4;
-  document.getElementById('cfgActiveProb').value = c.social?.activeReplyProbability ?? 0.35;
+  document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 60;
+  document.getElementById('cfgMaxSendsMin').value = c.social?.rateLimit?.maxSendsPerMinute ?? 8;
+  document.getElementById('cfgActiveProb').value = c.social?.activeReplyProbability ?? 0.85;
+  document.getElementById('cfgAmbientProb').value = c.social?.ambientReplyProbability ?? 0.38;
+  document.getElementById('cfgPersonaDriven').checked = c.social?.personaDrivenEngagement !== false;
+  document.getElementById('cfgProactive').checked = c.social?.proactiveEnabled === true;
+  refreshCuaHealth();
 }
 async function saveSettings() {
   const splitIds = (v) => String(v || '').split(/[,;\\s]+/).map((s) => s.trim()).filter(Boolean);
+  const revPort = Number(document.getElementById('cfgReverseWsPort').value) || 3021;
+  const revPath = document.getElementById('cfgReverseWsPath').value.trim() || '/onebot/v11/ws';
   const patch = {
     ownerQQ: document.getElementById('cfgOwnerQQ').value.trim(),
     botNames: splitIds(document.getElementById('cfgBotNames').value),
@@ -692,22 +1097,37 @@ async function saveSettings() {
       groups: splitIds(document.getElementById('cfgAllowGroups').value),
       private: splitIds(document.getElementById('cfgAllowPrivate').value)
     },
-    onebot: { transport: document.getElementById('cfgTransport').value },
+    onebot: {
+      transport: document.getElementById('cfgTransport').value,
+      reverseWs: {
+        port: revPort,
+        path: revPath
+      }
+    },
     runtime: {
       model: document.getElementById('cfgChatModel').value,
       consolidatorModel: document.getElementById('cfgConsModel').value,
-      maxEpisodeTurns: Number(document.getElementById('cfgMaxEpTurns').value) || 6
+      maxEpisodeTurns: Number(document.getElementById('cfgMaxEpTurns').value) || 6,
+      allowWebSearch: document.getElementById('cfgAllowWebSearch').checked,
+      allowBrowser: document.getElementById('cfgAllowBrowser').checked,
+      allowComputerUse: document.getElementById('cfgAllowComputerUse').checked,
+      computerUseAllowOwnerGroupAt: document.getElementById('cfgCuaOwnerGroupAt').checked,
+      keepDisplayAwake: document.getElementById('cfgKeepDisplayAwake').checked
     },
     social: {
+      personaDrivenEngagement: document.getElementById('cfgPersonaDriven').checked,
+      proactiveEnabled: document.getElementById('cfgProactive').checked,
       activeReplyProbability: Number(document.getElementById('cfgActiveProb').value),
+      ambientReplyProbability: Number(document.getElementById('cfgAmbientProb').value),
       rateLimit: {
-        maxWakesPerHour: Number(document.getElementById('cfgMaxWakesHr').value) || 12,
-        maxSendsPerMinute: Number(document.getElementById('cfgMaxSendsMin').value) || 4
+        maxWakesPerHour: Number(document.getElementById('cfgMaxWakesHr').value) || 60,
+        maxSendsPerMinute: Number(document.getElementById('cfgMaxSendsMin').value) || 8
       }
     }
   };
   const r = await api('/api/config', { method: 'POST', body: JSON.stringify(patch) });
   toast(r.ok ? '配置已保存并热生效' : '保存失败: ' + r.error);
+  loadSettingsTab();
   refreshAll();
 }
 
@@ -755,8 +1175,27 @@ function connectSse() {
   } catch {}
 }
 
+function connectNtqqSse(direct = false) {
+  try {
+    const base = direct ? NTQQ_DIRECT : '';
+    const es = new EventSource(base + '/api/ntqq/events?token=' + encodeURIComponent(token));
+    es.addEventListener('status', (e) => {
+      try { renderNtqq(JSON.parse(e.data)); } catch {}
+    });
+    es.addEventListener('log', () => {
+      if (document.getElementById('tab-qqlogin')?.classList.contains('active')) ntqqRefresh();
+    });
+    es.onerror = () => {
+      es.close();
+      if (!direct) setTimeout(() => connectNtqqSse(true), 1200);
+    };
+  } catch {}
+}
+
 refreshAll();
+ntqqRefresh();
 connectSse();
+connectNtqqSse(false);
 </script>
 </body>
 </html>`;

@@ -41,7 +41,8 @@ export class OneBotReverseWsServer extends EventEmitter {
   } = {}) {
     super();
     this.host = host;
-    this.port = Number(port) || 3001;
+    const parsedPort = Number(port);
+    this.port = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 3001;
     this.wsPath = path || '/onebot/v11/ws';
     this.accessToken = String(accessToken || '');
     this.server = null;

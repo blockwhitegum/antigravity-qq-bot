@@ -1,0 +1,525 @@
+#!/usr/bin/env node
+// Supervisor HTTP + SSE daemon for the Native macOS Headless NTQQ Engine.
+// Spawns worker.mjs directly via /opt/homebrew/bin/node (NEVER via /bin/sh or
+// /usr/bin/env so macOS SIP never strips DYLD_INSERT_LIBRARIES).
+
+import crypto from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, loadOrCreateControlToken } from '../../config.mjs';
+import { detectInstalledMacQQ, ensureMagicShimDylib } from './build-shim.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKER_PATH = path.join(__dirname, 'worker.mjs');
+
+function resolveNodeBinary() {
+  if (process.platform === 'darwin' && fs.existsSync('/opt/homebrew/bin/node')) {
+    return '/opt/homebrew/bin/node';
+  }
+  return process.execPath;
+}
+
+function readBody(req, maxBytes = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function setCorsHeaders(req, res) {
+  const origin = String(req.headers.origin || '');
+  if (!origin || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+    res.setHeader('access-control-allow-origin', origin || 'http://127.0.0.1:3190');
+    res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+    res.setHeader('access-control-allow-headers', 'content-type, x-qq-control-token');
+    res.setHeader('vary', 'Origin');
+  }
+}
+
+function sendJson(req, res, status, data) {
+  setCorsHeaders(req, res);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(data, null, 2));
+}
+
+export class NativeNtqqDaemon {
+  constructor({ config = null, host = null, port = null, token = null } = {}) {
+    this.config = config || loadConfig();
+    this.token = token || loadOrCreateControlToken(this.config);
+    const nativeCfg = this.config.onebot?.nativeNtqq || {};
+    this.host = host || nativeCfg.controlHost || '127.0.0.1';
+    this.port = port !== null ? Number(port) : (Number(nativeCfg.controlPort) || 3191);
+    this.dataDir = path.join(this.config._meta.dataDir, 'ntqq');
+    this.qqInfo = detectInstalledMacQQ();
+    this.worker = null;
+    this.server = null;
+    this.sseClients = new Set();
+    this.qrWaiters = [];
+    this.ipcWaiters = new Map();
+    this.boundPort = null;
+
+    this.snapshot = {
+      available: this.qqInfo.available,
+      qqVersion: this.qqInfo.version || '',
+      appid: this.qqInfo.appid || '',
+      running: false,
+      pid: null,
+      rssMb: 0,
+      state: this.qqInfo.available ? 'stopped' : 'unavailable',
+      stateText: this.qqInfo.available ? '未启动（点击获取二维码或启动内核）' : (this.qqInfo.error || '未检测到 QQ.app'),
+      selfUin: '',
+      selfUid: '',
+      selfNick: '',
+      avatarUrl: '',
+      reverseWsUrl: this._buildReverseWsUrl(),
+      reverseWsConnected: false,
+      qr: null,
+      quickLoginAccounts: [],
+      groups: [],
+      lastError: this.qqInfo.available ? '' : (this.qqInfo.error || ''),
+      logs: [],
+    };
+  }
+
+  _buildReverseWsUrl() {
+    const rev = this.config.onebot?.reverseWs || {};
+    const h = rev.host || '127.0.0.1';
+    const p = Number(rev.port) || 3021;
+    const wsPath = rev.path || '/onebot/v11/ws';
+    return `ws://${h}:${p}${wsPath}`;
+  }
+
+  _hasSavedAccount() {
+    try {
+      if (fs.existsSync(path.join(this.dataDir, 'last-login.json'))) return true;
+      const accDir = path.join(this.dataDir, 'Accounts');
+      if (fs.existsSync(accDir)) {
+        return fs.readdirSync(accDir).some((name) => /^\d{5,}$/.test(name));
+      }
+    } catch {}
+    return false;
+  }
+
+  _pushLog(level, message, tsMs = Date.now()) {
+    const entry = { level, message: String(message || ''), tsMs };
+    this.snapshot.logs.push(entry);
+    if (this.snapshot.logs.length > 150) {
+      this.snapshot.logs.splice(0, this.snapshot.logs.length - 150);
+    }
+    this._broadcast('log', entry);
+  }
+
+  _broadcast(event, data) {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of this.sseClients) {
+      try { res.write(frame); } catch { this.sseClients.delete(res); }
+    }
+  }
+
+  _resolveQrWaiters(statusSnap) {
+    while (this.qrWaiters.length > 0) {
+      const w = this.qrWaiters.shift();
+      clearTimeout(w.timer);
+      w.resolve(statusSnap);
+    }
+  }
+
+  getStatus() {
+    // Reload reverseWsUrl in case config.json was updated on disk
+    try {
+      const cfgPath = this.config._meta?.configPath;
+      if (cfgPath && fs.existsSync(cfgPath)) {
+        this.config = loadConfig(cfgPath);
+      }
+      this.snapshot.reverseWsUrl = this._buildReverseWsUrl();
+    } catch {}
+    return {
+      ok: true,
+      ...this.snapshot,
+      running: Boolean(this.worker && this.worker.exitCode === null),
+      pid: this.worker?.pid ?? null,
+    };
+  }
+
+  ensureWorkerStarted({ autoRequestQr = false } = {}) {
+    this.qqInfo = detectInstalledMacQQ();
+    this.snapshot.available = this.qqInfo.available;
+    this.snapshot.qqVersion = this.qqInfo.version || '';
+    this.snapshot.appid = this.qqInfo.appid || '';
+    if (!this.qqInfo.available) {
+      this.snapshot.state = 'unavailable';
+      this.snapshot.stateText = this.qqInfo.error || '未检测到 QQ.app';
+      this.snapshot.lastError = this.snapshot.stateText;
+      return { ok: false, error: this.snapshot.stateText };
+    }
+
+    if (this.worker && this.worker.exitCode === null) {
+      return { ok: true, alreadyRunning: true, pid: this.worker.pid };
+    }
+
+    // Reap any stale orphan worker.mjs processes from previous crashes/restarts so two workers never fight over 3021
+    try {
+      const out = execFileSync('/usr/bin/pgrep', ['-f', WORKER_PATH], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of out.split(/\r?\n/)) {
+        const orphanPid = Number(line.trim());
+        if (Number.isInteger(orphanPid) && orphanPid > 0 && orphanPid !== process.pid && orphanPid !== this.worker?.pid) {
+          this._pushLog('warn', `Cleaning up stale orphan NTQQ worker PID ${orphanPid}`);
+          try { process.kill(orphanPid, 'SIGTERM'); } catch {}
+        }
+      }
+    } catch {}
+
+    const dylibPath = ensureMagicShimDylib(__dirname);
+    const nodeBin = resolveNodeBinary();
+    const rev = this.config.onebot?.reverseWs || {};
+    const workerCfg = {
+      qqInfo: this.qqInfo,
+      dataDir: this.dataDir,
+      reverseWsUrl: this._buildReverseWsUrl(),
+      reverseWsToken: String(rev.accessToken || ''),
+      autoRequestQr,
+    };
+
+    const childEnv = {
+      ...process.env,
+      DYLD_INSERT_LIBRARIES: dylibPath,
+      DYLD_FRAMEWORK_PATH: this.qqInfo.appDir,
+      DYLD_LIBRARY_PATH: `${this.qqInfo.appDir}:${this.qqInfo.sharpLibDir}`,
+      NATIVE_NTQQ_CONFIG: JSON.stringify(workerCfg),
+    };
+
+    this.snapshot.state = 'starting';
+    this.snapshot.stateText = '正在启动原生 NTQQ 内核进程...';
+    this.snapshot.lastError = '';
+    this._pushLog('info', `Spawning native NTQQ worker via ${nodeBin} (QQ ${this.qqInfo.version})`);
+
+    const child = spawn(nodeBin, [WORKER_PATH], {
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    this.worker = child;
+    this.snapshot.running = true;
+    this.snapshot.pid = child.pid;
+    this._broadcast('status', this.getStatus());
+
+    child.stdout.on('data', (chunk) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) this._pushLog('info', text.slice(0, 400));
+    });
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) this._pushLog('warn', text.slice(0, 400));
+    });
+
+    child.on('message', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'log') {
+        this._pushLog(msg.level || 'info', msg.message, msg.tsMs);
+        return;
+      }
+      if (msg.type === 'group_history_result') {
+        const w = this.ipcWaiters.get(msg.reqId);
+        if (w) {
+          this.ipcWaiters.delete(msg.reqId);
+          clearTimeout(w.timer);
+          w.resolve(msg);
+        }
+        return;
+      }
+      if (msg.type === 'status') {
+        const hadQr = Boolean(this.snapshot.qr?.pngDataUrl);
+        this.snapshot.state = msg.state || this.snapshot.state;
+        this.snapshot.stateText = msg.stateText || this.snapshot.stateText;
+        this.snapshot.selfUin = msg.selfUin ?? this.snapshot.selfUin;
+        this.snapshot.selfUid = msg.selfUid ?? this.snapshot.selfUid;
+        this.snapshot.selfNick = msg.selfNick ?? this.snapshot.selfNick;
+        this.snapshot.avatarUrl = msg.avatarUrl ?? this.snapshot.avatarUrl;
+        this.snapshot.reverseWsUrl = msg.reverseWsUrl ?? this.snapshot.reverseWsUrl;
+        this.snapshot.reverseWsConnected = Boolean(msg.reverseWsConnected);
+        this.snapshot.rssMb = msg.rssMb ?? this.snapshot.rssMb;
+        this.snapshot.qr = msg.qr === undefined ? this.snapshot.qr : msg.qr;
+        if (Array.isArray(msg.quickLoginAccounts)) {
+          this.snapshot.quickLoginAccounts = msg.quickLoginAccounts;
+        }
+        if (Array.isArray(msg.groups)) {
+          this.snapshot.groups = msg.groups;
+        }
+        this.snapshot.lastError = msg.lastError ?? this.snapshot.lastError;
+        const snap = this.getStatus();
+        this._broadcast('status', snap);
+        if (msg.qr?.pngDataUrl && (!hadQr || msg.state === 'qr_ready')) {
+          this._resolveQrWaiters(snap);
+        } else if (msg.state === 'online' || msg.state === 'error') {
+          this._resolveQrWaiters(snap);
+        }
+      }
+    });
+
+    child.on('exit', (code, signal) => {
+      if (this.worker === child) {
+        this.worker = null;
+        this.snapshot.running = false;
+        this.snapshot.pid = null;
+        this.snapshot.reverseWsConnected = false;
+        if (this.snapshot.state !== 'logged_out') {
+          this.snapshot.state = 'stopped';
+          this.snapshot.stateText = code === 0 ? '内核已停止' : `内核已退出 (code=${code ?? 'null'} signal=${signal ?? 'none'})`;
+        }
+        this._pushLog('info', `Worker exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
+        this._broadcast('status', this.getStatus());
+        this._resolveQrWaiters(this.getStatus());
+      }
+    });
+
+    return { ok: true, alreadyRunning: false, pid: child.pid };
+  }
+
+  async stopWorker() {
+    if (!this.worker) return { ok: true, stopped: true };
+    const child = this.worker;
+    this.worker = null;
+    try { child.send({ cmd: 'logout' }); } catch {}
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        resolve();
+      }, 2500);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try { child.kill('SIGTERM'); } catch {}
+    });
+    this.snapshot.running = false;
+    this.snapshot.pid = null;
+    this.snapshot.reverseWsConnected = false;
+    this.snapshot.qr = null;
+    this.snapshot.state = 'stopped';
+    this.snapshot.stateText = '内核已停止';
+    this._broadcast('status', this.getStatus());
+    return { ok: true, stopped: true };
+  }
+
+  async requestQrCode({ waitMs = 6000 } = {}) {
+    const startRes = this.ensureWorkerStarted({ autoRequestQr: true });
+    if (!startRes.ok) return { ok: false, error: startRes.error, ...this.getStatus() };
+
+    if (this.worker && this.worker.connected) {
+      this.snapshot.qr = null;
+      this.worker.send({ cmd: 'get_qr' });
+    }
+
+    if (waitMs > 0 && !this.snapshot.qr?.pngDataUrl) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.qrWaiters = this.qrWaiters.filter((w) => w.resolve !== resolve);
+          resolve();
+        }, waitMs);
+        timer.unref?.();
+        this.qrWaiters.push({ resolve, timer });
+      });
+    }
+    return this.getStatus();
+  }
+
+  _isAuthorized(req, url) {
+    const headerTok = String(req.headers['x-qq-control-token'] ?? '').trim();
+    const queryTok = String(url.searchParams.get('token') ?? '').trim();
+    return Boolean(this.token) && (headerTok === this.token || queryTok === this.token);
+  }
+
+  async start() {
+    this.server = http.createServer(async (req, res) => {
+      setCorsHeaders(req, res);
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const url = new URL(req.url || '/', `http://${this.host}:${this.port || 3191}`);
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        return sendJson(req, res, 200, { ok: true, service: 'native-ntqq-daemon' });
+      }
+
+      if (!this._isAuthorized(req, url)) {
+        return sendJson(req, res, 401, { ok: false, error: 'Unauthorized' });
+      }
+
+      try {
+        if (req.method === 'GET' && url.pathname === '/api/ntqq/status') {
+          return sendJson(req, res, 200, this.getStatus());
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/ntqq/events') {
+          setCorsHeaders(req, res);
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            connection: 'keep-alive',
+          });
+          this.sseClients.add(res);
+          res.write(`event: status\ndata: ${JSON.stringify(this.getStatus())}\n\n`);
+          req.on('close', () => this.sseClients.delete(res));
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/start') {
+          const r = this.ensureWorkerStarted({ autoRequestQr: false });
+          return sendJson(req, res, r.ok ? 200 : 400, { ...this.getStatus(), ...r });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/qrcode') {
+          const snap = await this.requestQrCode({ waitMs: 7000 });
+          return sendJson(req, res, snap.ok ? 200 : 400, snap);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/quick-login') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const uin = String(body.uin || '').trim();
+          if (!/^\d+$/.test(uin)) {
+            return sendJson(req, res, 400, { ok: false, error: 'Invalid uin' });
+          }
+          const r = this.ensureWorkerStarted({ autoRequestQr: false });
+          if (!r.ok) return sendJson(req, res, 400, { ...this.getStatus(), ...r });
+          this.worker?.send({ cmd: 'quick_login', uin });
+          return sendJson(req, res, 200, this.getStatus());
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/refresh-groups') {
+          this.worker?.send({ cmd: 'refresh_groups' });
+          return sendJson(req, res, 200, this.getStatus());
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/group-history') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const groupId = String(body.groupId || body.group_id || '').trim();
+          if (!/^\d+$/.test(groupId)) {
+            return sendJson(req, res, 400, { ok: false, error: 'Invalid groupId' });
+          }
+          if (!this.worker || !this.worker.connected) {
+            return sendJson(req, res, 503, { ok: false, error: 'NTQQ worker is not running' });
+          }
+          const reqId = `hist_${crypto.randomBytes(6).toString('hex')}`;
+          const result = await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              this.ipcWaiters.delete(reqId);
+              resolve({ ok: false, error: 'Timed out waiting for group history from NTQQ worker', messages: [] });
+            }, 25_000);
+            timer.unref?.();
+            this.ipcWaiters.set(reqId, { resolve, timer });
+            this.worker.send({
+              cmd: 'group_history',
+              reqId,
+              groupId,
+              maxMessages: Number(body.maxMessages) || 400,
+              maxPages: Number(body.maxPages) || 20,
+            });
+          });
+          return sendJson(req, res, result.ok ? 200 : 500, result);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/restart') {
+          await this.stopWorker();
+          if (this._hasSavedAccount()) {
+            const r = this.ensureWorkerStarted({ autoRequestQr: false });
+            if (!r.ok) return sendJson(req, res, 400, { ...this.getStatus(), ...r });
+            await new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                this.qrWaiters = this.qrWaiters.filter((w) => w.resolve !== resolve);
+                resolve();
+              }, 7500);
+              timer.unref?.();
+              this.qrWaiters.push({ resolve, timer });
+            });
+            return sendJson(req, res, 200, this.getStatus());
+          }
+          const snap = await this.requestQrCode({ waitMs: 6000 });
+          return sendJson(req, res, snap.ok ? 200 : 400, snap);
+        }
+
+        if (req.method === 'POST' && (url.pathname === '/api/ntqq/stop' || url.pathname === '/api/ntqq/logout')) {
+          const isLogout = url.pathname.endsWith('/logout');
+          await this.stopWorker();
+          if (isLogout) {
+            this.snapshot.selfUin = '';
+            this.snapshot.selfUid = '';
+            this.snapshot.selfNick = '';
+            this.snapshot.avatarUrl = '';
+            this.snapshot.groups = [];
+            this.snapshot.state = 'logged_out';
+            this.snapshot.stateText = '已退出登录';
+            this._broadcast('status', this.getStatus());
+          }
+          return sendJson(req, res, 200, this.getStatus());
+        }
+
+        return sendJson(req, res, 404, { ok: false, error: 'Not found' });
+      } catch (err) {
+        return sendJson(req, res, 500, { ok: false, error: String(err?.message || err) });
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(this.port, this.host, () => {
+        this.server.off('error', reject);
+        resolve();
+      });
+    });
+
+    const addr = this.server.address();
+    this.boundPort = typeof addr === 'object' && addr ? addr.port : this.port;
+    if (this.qqInfo.available && this._hasSavedAccount() && !this.worker) {
+      this.ensureWorkerStarted({ autoRequestQr: false });
+    }
+    return { host: this.host, port: this.boundPort };
+  }
+
+  async stop() {
+    await this.stopWorker();
+    for (const res of this.sseClients) {
+      try { res.end(); } catch {}
+    }
+    this.sseClients.clear();
+    if (this.server) {
+      this.server.closeAllConnections?.();
+      await new Promise((resolve) => this.server.close(() => resolve()));
+      this.server = null;
+    }
+  }
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const daemon = new NativeNtqqDaemon();
+  const shutdown = async () => {
+    await daemon.stop();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => { void shutdown(); });
+  process.on('SIGTERM', () => { void shutdown(); });
+  daemon.start().then((ep) => {
+    console.error(`[native-ntqq ${new Date().toISOString()}] Daemon listening on http://${ep.host}:${ep.port}`);
+  }).catch((err) => {
+    console.error(err?.stack || err);
+    process.exit(1);
+  });
+}

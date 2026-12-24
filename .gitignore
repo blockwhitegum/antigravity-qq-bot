@@ -3,6 +3,7 @@ config.json
 data/
 dist/
 lagrange/
+llbot/
 logs/
 *.db
 *.db-wal
@@ -13,3 +14,21 @@ logs/
 node_modules/
 .DS_Store
 Thumbs.db
+
+# Local session handoff notes (may contain personal QQ IDs / local paths)
+HANDOFF.md
+
+# Compiled native shims & helper binaries (built automatically on host)
+*.dylib
+plugins/computer-use/bin/
+
+# Computer-Use runtime desktop screenshots & credentials guard
+plugins/computer-use/shots/
+**/shots/*.jpg
+**/shots/*.jpeg
+**/shots/*.png
+**/shots/*.webp
+*.pem
+*.key
+*cookies*.json
+*credentials*.json

@@ -3,11 +3,12 @@
 // within an active window so prefix prompt-caching stays hot, then retiring &
 // auto-archiving before context can ever bloat!).
 
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
-import { extractTurnTranscript, parsePromptSections } from './transcript-reader.mjs';
+import { extractTurnTranscript, inspectTurnSubagentState, parsePromptSections } from './transcript-reader.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -50,8 +51,9 @@ export class AntigravityRuntimeAdapter {
     agentapiBin = process.platform === 'win32' ? 'agentapi.bat' : 'agentapi',
     lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || '',
     csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '',
-    pollMs = 900,
-    initialGraceMs = 350,
+    pollMs = 400,
+    initialGraceMs = 200,
+    onProfileFallback = null,
     logger = () => {},
   }) {
     this.config = config;
@@ -64,7 +66,15 @@ export class AntigravityRuntimeAdapter {
     this.csrfToken = csrfToken;
     this.pollMs = pollMs;
     this.initialGraceMs = initialGraceMs;
+    this.onProfileFallback = onProfileFallback;
     this.logger = logger;
+    this.profileStats = {
+      lastUsedProfile: null,
+      lastRequestedProfile: '',
+      fallbackCount: 0,
+      lastFallbackReason: '',
+      lastFallbackAtMs: 0,
+    };
     // Tracks highest ingested seq already delivered into each active episode
     this.episodeLastSeq = new Map();
   }
@@ -94,13 +104,24 @@ export class AntigravityRuntimeAdapter {
       const res = await this._runAgentApi(buildArgs(Boolean(profile)));
       const convId = parseConversationId(res.stdout) || parseConversationId(res.stderr);
       if (!convId) throw new Error(`Could not parse conversation ID from agentapi output: ${res.stdout.slice(0, 200)}`);
+      this.profileStats.lastUsedProfile = Boolean(profile);
+      this.profileStats.lastRequestedProfile = String(profile || '');
       return { conversationId: convId, usedProfile: Boolean(profile) };
     } catch (err) {
       if (profile && this.config.runtime.fallbackWithoutProfile !== false) {
-        this.logger(`agentapi --profile=${profile} failed (${err?.message ?? err}); retrying without --profile (PreToolUse hook still guards tools).`);
+        const reason = String(err?.message ?? err).slice(0, 240);
+        this.profileStats.fallbackCount += 1;
+        this.profileStats.lastUsedProfile = false;
+        this.profileStats.lastRequestedProfile = String(profile || '');
+        this.profileStats.lastFallbackReason = reason;
+        this.profileStats.lastFallbackAtMs = Date.now();
+        this.logger(`[WARN] [PROFILE_FALLBACK] agentapi --profile=${profile} failed (${reason}); retrying without --profile (PreToolUse hook still guards tools).`);
         const res = await this._runAgentApi(buildArgs(false));
         const convId = parseConversationId(res.stdout) || parseConversationId(res.stderr);
         if (!convId) throw new Error(`Could not parse conversation ID on fallback: ${res.stdout.slice(0, 200)}`);
+        try {
+          this.onProfileFallback?.({ profile, error: this.profileStats.lastFallbackReason, conversationId: convId });
+        } catch {}
         return { conversationId: convId, usedProfile: false };
       }
       throw err;
@@ -115,45 +136,111 @@ export class AntigravityRuntimeAdapter {
     await this._runAgentApi(args);
   }
 
-  async waitForIdle(conversationId, { timeoutMs = 90_000, pollMs = this.pollMs } = {}) {
+  async _queryRunState(targetConvId) {
+    let state = 'UNKNOWN';
+    if (this.lsAddress && this.csrfToken) {
+      try {
+        const res = await this.fetchImpl(
+          `http://${this.lsAddress}/product.v1.ConversationService/GetConversation`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'connect-protocol-version': '1',
+              'x-antigravity-csrf-token': this.csrfToken,
+            },
+            body: JSON.stringify({ conversationId: String(targetConvId) }),
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (res.ok) {
+          const j = await res.json();
+          state = String(j?.state?.runState || j?.conversation?.state?.runState || 'UNKNOWN');
+        }
+      } catch {}
+    }
+    if (state === 'UNKNOWN') {
+      try {
+        const { stdout } = await this._runAgentApi(['get-conversation-metadata', String(targetConvId)], { timeoutMs: 8000 });
+        state = parseRunState(stdout);
+      } catch {
+        return 'POLL_ERROR';
+      }
+    }
+    return state;
+  }
+
+  async waitForIdle(
+    conversationId,
+    {
+      timeoutMs = 90_000,
+      pollMs = this.pollMs,
+      turnIndex = null,
+      appDataDir = undefined,
+      onSubagentWait = null,
+      subagentCheckEveryPolls = 3,
+      deadSubagentMaxStrikes = 4,
+    } = {}
+  ) {
     const start = Date.now();
     // Brief grace delay so the language server transitions from IDLE -> RUNNING
     if (this.initialGraceMs > 0) {
       await new Promise((r) => setTimeout(r, Math.min(this.initialGraceMs, pollMs)));
     }
+    const inspectOpts = appDataDir ? { appDataDir } : {};
+    const idleSubagentStrikes = new Map();
+    let subagentWaitPolls = 0;
+
     while (Date.now() - start < timeoutMs) {
-      let state = 'UNKNOWN';
-      if (this.lsAddress && this.csrfToken) {
-        try {
-          const res = await this.fetchImpl(
-            `http://${this.lsAddress}/product.v1.ConversationService/GetConversation`,
-            {
-              method: 'POST',
-              headers: {
-                'content-type': 'application/json',
-                'connect-protocol-version': '1',
-                'x-antigravity-csrf-token': this.csrfToken,
-              },
-              body: JSON.stringify({ conversationId: String(conversationId) }),
-              signal: AbortSignal.timeout(5000),
-            }
-          );
-          if (res.ok) {
-            const j = await res.json();
-            state = String(j?.state?.runState || j?.conversation?.state?.runState || 'UNKNOWN');
-          }
-        } catch {}
-      }
-      if (state === 'UNKNOWN') {
-        try {
-          const { stdout } = await this._runAgentApi(['get-conversation-metadata', String(conversationId)], { timeoutMs: 8000 });
-          state = parseRunState(stdout);
-        } catch {
-          return { completed: false, state: 'POLL_ERROR', elapsedMs: Date.now() - start };
-        }
+      const state = await this._queryRunState(conversationId);
+      if (state === 'POLL_ERROR') {
+        return { completed: false, state: 'POLL_ERROR', elapsedMs: Date.now() - start };
       }
       if (state === 'RUN_STATE_IDLE') {
-        return { completed: true, state, elapsedMs: Date.now() - start };
+        const sub = inspectTurnSubagentState(conversationId, turnIndex, inspectOpts);
+        if (sub.allSettled) {
+          return { completed: true, state, elapsedMs: Date.now() - start, subagentIds: sub.spawnedIds };
+        }
+
+        try {
+          onSubagentWait?.({
+            pendingSubagentIds: sub.pendingSubagentIds,
+            spawnedIds: sub.spawnedIds,
+            elapsedMs: Date.now() - start,
+          });
+        } catch {}
+
+        subagentWaitPolls += 1;
+        if (sub.pendingSubagentIds.length > 0 && subagentWaitPolls % Math.max(1, subagentCheckEveryPolls) === 0) {
+          for (const subId of sub.pendingSubagentIds) {
+            const subState = await this._queryRunState(subId);
+            if (subState === 'RUN_STATE_IDLE' || subState === 'POLL_ERROR' || subState === 'RUN_STATE_CANCELLING') {
+              idleSubagentStrikes.set(subId, (idleSubagentStrikes.get(subId) || 0) + 1);
+            } else {
+              idleSubagentStrikes.set(subId, 0);
+            }
+          }
+          const allDead = sub.pendingSubagentIds.every(
+            (id) => (idleSubagentStrikes.get(id) || 0) >= deadSubagentMaxStrikes
+          );
+          if (allDead) {
+            const recheck = inspectTurnSubagentState(conversationId, turnIndex, inspectOpts);
+            if (recheck.allSettled) {
+              return { completed: true, state, elapsedMs: Date.now() - start, subagentIds: recheck.spawnedIds };
+            }
+            if (recheck.pendingSubagentIds.length > 0) {
+              this.logger(
+                `[WARN] [SUBAGENT_IDLE_NO_WAKE] Subagents [${recheck.pendingSubagentIds.join(', ')}] remained IDLE without waking ${conversationId}; ending wait.`
+              );
+              return {
+                completed: true,
+                state: 'SUBAGENT_IDLE_NO_WAKE',
+                elapsedMs: Date.now() - start,
+                subagentIds: recheck.spawnedIds,
+              };
+            }
+          }
+        }
       }
       await new Promise((r) => setTimeout(r, pollMs));
     }
@@ -198,15 +285,18 @@ export class AntigravityRuntimeAdapter {
     personaText = '',
     recentMessages = [],
     triggerSummary = '',
+    onSubagentWait = null,
+    appDataDir = undefined,
     nowMs = Date.now(),
   }) {
     const startMs = Date.now();
     const activeSpeakerIds = [...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => m.userId))];
-    const coreHash = this.memory.getCoreSnapshotHash(chatKey, activeSpeakerIds) + ':' + estimateTokens(personaText);
+    const personaHash = crypto.createHash('sha1').update(String(personaText || '')).digest('hex').slice(0, 12);
+    const coreHash = `${this.memory.getCoreSnapshotHash(chatKey, activeSpeakerIds)}:${personaHash}`;
     const activeEp = this.memory.getActiveEpisode(chatKey);
 
     const maxTurns = Number(this.config.runtime.maxEpisodeTurns) || 6;
-    const idleMs = Number(this.config.runtime.episodeIdleMs) || 720_000;
+    const idleMs = Number(this.config.runtime.episodeIdleMs) || 270_000;
     const model = this.config.runtime.model || 'gemini-helium-high';
     const latestSeq = recentMessages.length > 0 ? recentMessages[recentMessages.length - 1].seq : 0;
 
@@ -225,7 +315,12 @@ export class AntigravityRuntimeAdapter {
       }
     }
 
-    const autoRecalls = this.memory.autoRecallForWindow(chatKey, recentMessages, { nowMs });
+    const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
+    const sharedGroups = dmTargetId && typeof this.memory.resolveSharedGroupsForUser === 'function'
+      ? this.memory.resolveSharedGroupsForUser(dmTargetId, this.config.allow?.groups || [], { ownerQQ: this.config.ownerQQ })
+      : [];
+
+    const autoRecalls = this.memory.autoRecallForWindow(chatKey, recentMessages, { extraScopes: sharedGroups, nowMs });
 
     // Branch A: Cache-hot incremental delta turn inside active bounded episode
     if (reuseEpisode) {
@@ -239,25 +334,32 @@ export class AntigravityRuntimeAdapter {
         nowMs,
       });
 
+      const turnIdx = reuseEpisode.turnCount + 1;
       await this._sendMessage({
         conversationId: reuseEpisode.conversationId,
         prompt: delta.text,
         model,
       });
       const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
-        timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 90_000,
+        timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
+        turnIndex: turnIdx,
+        onSubagentWait,
+        appDataDir,
       });
 
       this.memory.bumpEpisodeTurn(reuseEpisode.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
       this.episodeLastSeq.set(reuseEpisode.id, latestSeq);
 
       const cachedPrefix = reuseEpisode.promptTokensEst + this.toolSchemaTokensEst;
-      const turnIdx = reuseEpisode.turnCount + 1;
       const latencyMs = Date.now() - startMs;
-      const transcript = extractTurnTranscript(reuseEpisode.conversationId, turnIdx);
-      const effectivePromptTok = transcript.found && transcript.totals?.inputTokens
+      const transcript = extractTurnTranscript(
+        reuseEpisode.conversationId,
+        turnIdx,
+        appDataDir ? { appDataDir } : {}
+      );
+      const effectivePromptTok = transcript.found && transcript.totals
         ? transcript.totals.inputTokens
-        : cachedPrefix + delta.tokensEst;
+        : delta.tokensEst;
       const effectiveCacheTok = transcript.found && transcript.totals
         ? transcript.totals.cacheReadTokens
         : cachedPrefix;
@@ -279,7 +381,7 @@ export class AntigravityRuntimeAdapter {
         actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
         actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
         actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
-        estPromptTokens: cachedPrefix + delta.tokensEst,
+        estPromptTokens: delta.tokensEst,
         estCachedTokens: cachedPrefix,
         latencyMs,
         tsMs: Date.now(),
@@ -316,17 +418,67 @@ export class AntigravityRuntimeAdapter {
     // Branch B: Fresh episode with frozen Tier-1 core memory & selective speaker cards
     const groupCore = this.memory.getCoreBlock(chatKey, 'group_core').content;
     const workingNotes = this.memory.getCoreBlock(chatKey, 'working_notes').content;
-    const speakerCards = this.memory.getActiveSpeakerCards(chatKey, activeSpeakerIds);
+    const sharedGroupCores = [];
+    if (chatKey.startsWith('private:') && sharedGroups.length > 0) {
+      let coreBudget = 1400;
+      for (const grpKey of sharedGroups.slice(0, 2)) {
+        const content = String(this.memory.getCoreBlock(grpKey, 'group_core').content || '').trim();
+        if (!content) continue;
+        const clipped = content.length > coreBudget ? content.slice(0, Math.max(0, coreBudget)) : content;
+        if (clipped) {
+          sharedGroupCores.push({ chatKey: grpKey, content: clipped });
+          coreBudget -= clipped.length;
+        }
+        if (coreBudget <= 80) break;
+      }
+    }
+    const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.memory.getRecentMediaIndex === 'function'
+      ? this.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
+      : [];
+    const speakerLookupIds = [
+      ...new Set([
+        ...activeSpeakerIds,
+        ...(dmTargetId ? [dmTargetId] : []),
+        ...sharedGroupFiles.map((f) => f.userId).filter(Boolean),
+      ]),
+    ];
+    let speakerCards = [];
+    if (chatKey.startsWith('private:') && sharedGroups.length > 0) {
+      const mergedCards = new Map();
+      for (const scopeKey of [...sharedGroups, chatKey]) {
+        for (const card of this.memory.getActiveSpeakerCards(scopeKey, speakerLookupIds)) {
+          const prev = mergedCards.get(card.userId);
+          if (!prev || String(card.cardText || '').length >= String(prev.cardText || '').length) {
+            mergedCards.set(card.userId, card);
+          }
+        }
+      }
+      speakerCards = [...mergedCards.values()];
+    } else {
+      speakerCards = this.memory.getActiveSpeakerCards(chatKey, speakerLookupIds);
+    }
+    const affinities = typeof this.memory.getAffinitiesForUsers === 'function'
+      ? this.memory.getAffinitiesForUsers(speakerLookupIds)
+      : [];
     const windowText = recentMessages.map((m) => m.content).join(' ');
-    const slangMatches = this.memory.matchSlangInText(chatKey, windowText, 4);
+    const slangMatches = this.memory.matchSlangInText(
+      chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
+      windowText,
+      4
+    );
 
     const frame = buildEpisodeFrame({
       chatKey,
       botSelfId,
       personaText,
       groupCore,
+      sharedGroups,
+      sharedGroupCores,
+      sharedGroupFiles,
       workingNotes,
       speakerCards,
+      affinities,
+      allowedDmUsers: this.config.allow?.private || [],
       autoRecalls,
       slangMatches,
       recentMessages,
@@ -352,11 +504,18 @@ export class AntigravityRuntimeAdapter {
     this.episodeLastSeq.set(ep.id, latestSeq);
 
     const waitRes = await this.waitForIdle(created.conversationId, {
-      timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 120_000,
+      timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
+      turnIndex: 1,
+      onSubagentWait,
+      appDataDir,
     });
 
     const latencyMs = Date.now() - startMs;
-    const transcript = extractTurnTranscript(created.conversationId, 1);
+    const transcript = extractTurnTranscript(
+      created.conversationId,
+      1,
+      appDataDir ? { appDataDir } : {}
+    );
     const estTotal = frame.tokensEst + this.toolSchemaTokensEst;
     const effectivePromptTok = transcript.found && transcript.totals?.inputTokens
       ? transcript.totals.inputTokens
@@ -481,6 +640,6 @@ export class AntigravityRuntimeAdapter {
       tsMs: Date.now(),
     });
 
-    return { ok: waitRes.completed, conversationId: created.conversationId, waitRes };
+    return { ok: waitRes.completed, conversationId: created.conversationId, usedProfile: created.usedProfile, waitRes };
   }
 }

@@ -32,6 +32,12 @@ export class LeanMcpServer {
     }
     try {
       const result = await tool.handler(args ?? {});
+      if (result && typeof result === 'object' && Array.isArray(result._mcpContent)) {
+        return {
+          isError: Boolean(result.isError),
+          content: result._mcpContent,
+        };
+      }
       const text = typeof result === 'string' ? result : JSON.stringify(result);
       return {
         isError: Boolean(result && typeof result === 'object' && result.ok === false),

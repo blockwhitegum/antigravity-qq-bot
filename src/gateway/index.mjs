@@ -1,14 +1,39 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import {
+  atomicWriteJson,
   loadConfig,
   loadOrCreateControlToken,
+  loadPersonaRaw,
   loadPersonaText,
+  readJsonSafe,
   resolveOneBotTransport,
   saveUserConfigPatch,
 } from '../config.mjs';
+import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { buildConsolidationPrompt, runHeuristicConsolidation } from '../memory/consolidator.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
-import { SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { buildCleanSubprocessEnv, extractFileContent } from '../qq/file-parser.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const SAFE_OPEN_EXTS = new Set([
+  '.pdf', '.xlsx', '.xls', '.csv', '.tsv', '.docx', '.doc', '.pptx', '.ppt',
+  '.txt', '.md', '.rtf', '.json', '.pages', '.numbers', '.key', '.odt', '.ods', '.odp',
+  '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic',
+  '.mp3', '.m4a', '.wav', '.mp4', '.mov',
+]);
+
+const BLOCKED_OPEN_APPS = new Set([
+  'terminal', 'iterm', 'iterm2', 'script editor', 'automator',
+  'keychain access', 'passwords', '1password', 'bitwarden', 'keepassxc',
+]);
+import { fetchReadableUrl } from '../qq/url-reader.mjs';
 import { OneBotWebSocketClient } from '../qq/onebot-ws.mjs';
 import { OneBotReverseWsServer } from '../qq/onebot-reverse-ws.mjs';
 import { SocialRouter } from '../qq/social-router.mjs';
@@ -24,6 +49,8 @@ export class QqBotGateway {
     onebotWs = null,
     reverseWsServer = null,
     runtimeAdapter = null,
+    openFileExecutor = null,
+    cuaHelperBin = null,
     logger = (msg) => console.error(`[qq-gateway ${new Date().toISOString()}] ${msg}`),
   } = {}) {
     this.config = config || loadConfig();
@@ -38,9 +65,10 @@ export class QqBotGateway {
     const fwd = this.config.onebot?.forward ?? this.config.snowluma ?? {};
     const rev = this.config.onebot?.reverseWs ?? {};
 
+    const revPort = Number(rev.port);
     this.reverseWs = reverseWsServer || new OneBotReverseWsServer({
       host: rev.host || '127.0.0.1',
-      port: Number(rev.port) || 3001,
+      port: Number.isInteger(revPort) && revPort >= 0 ? revPort : 3001,
       path: rev.path || '/onebot/v11/ws',
       accessToken: rev.accessToken || '',
     });
@@ -53,13 +81,15 @@ export class QqBotGateway {
     });
 
     // Wire bidirectional Reverse WS Action RPC seamlessly into SafeOneBotHttpClient!
-    this.onebotHttp.setWsActionCaller(async (action, params, opts) => {
-      if (this.reverseWs?.connected) {
-        const data = await this.reverseWs.callAction(action, params, opts);
-        return { handled: true, data };
-      }
-      return { handled: false };
-    });
+    if (!this.onebotHttp.wsActionCaller) {
+      this.onebotHttp.setWsActionCaller(async (action, params, opts) => {
+        if (this.reverseWs?.connected) {
+          const data = await this.reverseWs.callAction(action, params, opts);
+          return { handled: true, data };
+        }
+        return { handled: false };
+      });
+    }
 
     this.onebotWs = onebotWs || new OneBotWebSocketClient({
       wsUrl: fwd.wsUrl || 'ws://127.0.0.1:3001',
@@ -78,6 +108,7 @@ export class QqBotGateway {
       memoryEngine: this.memory,
       mcpServer: this.mcpBundle.server,
       toolSchemaTokensEst: this.mcpBundle.schemaTokensEst,
+      onProfileFallback: (info) => this._publishEvent('profile_fallback', info),
       logger: this.logger,
     });
 
@@ -85,6 +116,11 @@ export class QqBotGateway {
       config: this.config,
       memoryEngine: this.memory,
       onWake: (chatKey, wakeCtx) => this._handleWake(chatKey, wakeCtx),
+      onThrottled: (chatKey, info) => {
+        const msg = `[${chatKey}] 唤醒被限流 (${info.reason}${info.limit ? ` limit=${info.limit}` : ''}, reasons=${(info.reasons || []).join(',')})`;
+        this.logger(msg);
+        this.controlServer?.publishEvent('router_throttled', msg, info);
+      },
     });
 
     this.controlServer = new ControlApiServer({
@@ -95,13 +131,29 @@ export class QqBotGateway {
 
     this.selfInfo = { userId: '', nickname: '' };
     this.consolidationTimer = null;
+    this.proactiveTimer = null;
     this.discoveryTimer = null;
     this.consolidatingChats = new Set();
     this.controlEndpoint = null;
     this.reverseWsEndpoint = null;
+    this.cuaGrantRenewIntervalMs = 15_000;
+    this.openFileExecutor = openFileExecutor;
+    this.cuaHelperBin = cuaHelperBin;
+    this.keepAwakeProc = null;
+    this._started = false;
+    this._cuaStatusCache = null;
+    this._cuaStatusCacheAtMs = 0;
 
+    this.reloadPersonaProfile();
     this._bindTransportEvents(this.onebotWs, 'forward-ws');
     this._bindTransportEvents(this.reverseWs, 'reverse-ws');
+  }
+
+  _publishEvent(type, info = {}) {
+    const summary = type === 'profile_fallback'
+      ? `[PROFILE_FALLBACK] --profile=${info.profile || ''} 失败回退 (${info.error || 'unknown'})`
+      : String(info?.summary || type);
+    this.controlServer?.publishEvent(type, summary, info);
   }
 
   _bindTransportEvents(emitter, label) {
@@ -120,6 +172,7 @@ export class QqBotGateway {
     });
 
     emitter.on('message', (evt) => {
+      if (!isChatAllowed(this.config, evt.chatKey)) return;
       if (emitter.selfId && !this.selfInfo.userId) {
         this.selfInfo.userId = String(emitter.selfId);
       }
@@ -136,6 +189,33 @@ export class QqBotGateway {
       });
       if (ingested.deduplicated) return;
 
+      if (!evt.isSelf && Array.isArray(evt.media)) {
+        const firstImg = evt.media.find((m) => m?.type === 'image');
+        if (firstImg && evt.msgId) {
+          void this.onebotHttp.call('get_msg_image', {
+            msg_id: String(evt.msgId),
+            index: 0,
+            url: String(firstImg.url || ''),
+            localPath: String(firstImg.localPath || ''),
+          }, { timeoutMs: 8000 }).catch(() => {});
+        }
+        const firstFile = evt.media.find((m) => m?.type === 'file');
+        if (firstFile && evt.msgId && (Number(firstFile.fileSize || 0) <= 15 * 1024 * 1024)) {
+          void this.onebotHttp.call('get_msg_file', {
+            msg_id: String(evt.msgId),
+            index: 0,
+            localPath: String(firstFile.localPath || ''),
+            fileName: String(firstFile.name || ''),
+            ntMsgId: String(firstFile.ntMsgId || ''),
+            elementId: String(firstFile.elementId || ''),
+            fileUuid: String(firstFile.fileUuid || ''),
+            chatType: evt.chatKey.startsWith('group:') ? 2 : 1,
+            peerUid: evt.chatKey.replace(/^(group|private):/, ''),
+            downloadOnly: true,
+          }, { timeoutMs: 15_000 }).catch(() => {});
+        }
+      }
+
       const decision = this.router.handleIncomingMessage({ ...evt, seq: ingested.seq });
       if (!evt.isSelf) {
         this.controlServer.publishEvent(
@@ -146,18 +226,121 @@ export class QqBotGateway {
     });
 
     emitter.on('poke', (evt) => {
+      if (!isChatAllowed(this.config, evt.chatKey)) return;
       this.router.handlePoke(evt);
     });
   }
 
+  reloadPersonaProfile({ retireActiveEpisodes = false } = {}) {
+    try {
+      const raw = loadPersonaRaw(this.config._meta?.personaPath || '');
+      const profile = raw ? derivePersonaSocialProfile(raw) : null;
+      this.router.setPersonaProfile(profile);
+      if (retireActiveEpisodes && this.memory?.db) {
+        try {
+          this.memory.db
+            .prepare(`UPDATE episodes SET status = 'archived', retired_ms = ? WHERE status = 'active'`)
+            .run(Date.now());
+        } catch {}
+      }
+      return profile;
+    } catch {
+      return null;
+    }
+  }
+
   applyConfigPatch(patch) {
+    if (patch?.ownerQQ !== undefined) delete process.env.QQ_BOT_OWNER_QQ;
+    if (patch?.allow?.groups !== undefined) delete process.env.QQ_BOT_ALLOW_GROUPS;
+    if (patch?.allow?.private !== undefined) delete process.env.QQ_BOT_ALLOW_PRIVATE;
+    if (patch?.onebot?.transport !== undefined) delete process.env.QQ_BOT_ONEBOT_TRANSPORT;
+    if (patch?.runtime?.model !== undefined) delete process.env.QQ_BOT_MODEL;
+    if (patch?.runtime?.consolidatorModel !== undefined) delete process.env.QQ_BOT_CONSOLIDATOR_MODEL;
     const updated = saveUserConfigPatch(this.config, patch);
     this.config = updated;
+    this.transportMode = resolveOneBotTransport(updated);
     this.onebotHttp.config = updated;
     this.router.config = updated;
     this.runtime.config = updated;
     this.controlServer.config = updated;
+    this.reloadPersonaProfile();
+    this._syncKeepDisplayAwake();
     return updated;
+  }
+
+  _syncKeepDisplayAwake() {
+    const want = Boolean(
+      this._started &&
+      process.platform === 'darwin' &&
+      this.config.runtime?.keepDisplayAwake === true
+    );
+    if (want) {
+      if (this.keepAwakeProc && !this.keepAwakeProc.killed && this.keepAwakeProc.exitCode === null) {
+        return;
+      }
+      try {
+        const child = spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(process.pid)], {
+          stdio: 'ignore',
+        });
+        child.unref?.();
+        child.on('exit', () => {
+          if (this.keepAwakeProc === child) this.keepAwakeProc = null;
+        });
+        this.keepAwakeProc = child;
+      } catch (err) {
+        this.logger(`Failed to start caffeinate keepDisplayAwake: ${err?.message ?? err}`);
+      }
+    } else if (this.keepAwakeProc) {
+      try { this.keepAwakeProc.kill('SIGTERM'); } catch {}
+      this.keepAwakeProc = null;
+    }
+  }
+
+  async getCuaStatus({ force = false } = {}) {
+    const now = Date.now();
+    const keepAwakeActive = Boolean(
+      this.keepAwakeProc && !this.keepAwakeProc.killed && this.keepAwakeProc.exitCode === null
+    );
+    const base = {
+      ok: true,
+      allowComputerUse: this.config.runtime?.allowComputerUse === true,
+      computerUseAllowOwnerGroupAt: this.config.runtime?.computerUseAllowOwnerGroupAt !== false,
+      keepDisplayAwake: this.config.runtime?.keepDisplayAwake === true,
+      keepAwakeActive,
+      keepAwakePid: keepAwakeActive ? this.keepAwakeProc.pid : null,
+    };
+
+    const helperPath =
+      this.cuaHelperBin ||
+      process.env.QQ_BOT_CUA_HELPER_BIN ||
+      path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'bin', 'MacCuaHelper');
+    const helperInstalled = Boolean(helperPath && fs.existsSync(helperPath));
+    if (!helperInstalled) {
+      return { ...base, helperInstalled: false, helperStatus: null };
+    }
+
+    if (!force && this._cuaStatusCache && now - this._cuaStatusCacheAtMs < 3000) {
+      return { ...base, helperInstalled: true, helperStatus: this._cuaStatusCache };
+    }
+
+    let helperStatus = null;
+    try {
+      const { stdout } = await execFileAsync(helperPath, ['--status-once'], {
+        timeout: 3000,
+        maxBuffer: 512 * 1024,
+        env: buildCleanSubprocessEnv(),
+      });
+      const lastLine = String(stdout || '').trim().split(/\r?\n/).filter(Boolean).pop() || '';
+      if (lastLine) {
+        helperStatus = JSON.parse(lastLine);
+        this._cuaStatusCache = helperStatus;
+        this._cuaStatusCacheAtMs = now;
+      }
+    } catch (err) {
+      helperStatus = { ok: false, error: String(err?.message ?? err).slice(0, 200) };
+    }
+
+    return { ...base, helperInstalled: true, helperStatus };
   }
 
   async _discoverSnowLuma() {
@@ -192,13 +375,113 @@ export class QqBotGateway {
     }
   }
 
+  _resolveCuaShotsDir() {
+    if (process.env.QQ_BOT_CUA_SHOTS_DIR) {
+      return path.resolve(process.env.QQ_BOT_CUA_SHOTS_DIR);
+    }
+    return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'shots');
+  }
+
+  _evaluateComputerUseEligibility(chatKey, wakeCtx = null) {
+    const ownerQQ = String(this.config.ownerQQ || '').trim();
+    if (this.config.runtime?.allowComputerUse !== true || !ownerQQ) {
+      return { allowed: false, mode: null, grantedBy: '' };
+    }
+    if (chatKey === `private:${ownerQQ}`) {
+      return { allowed: true, mode: 'owner_dm', grantedBy: ownerQQ };
+    }
+    if (
+      this.config.runtime?.computerUseAllowOwnerGroupAt === true &&
+      chatKey.startsWith('group:') &&
+      Array.isArray(wakeCtx?.batch) &&
+      wakeCtx.batch.some((m) => !m.isSelf && String(m.userId) === ownerQQ && m.atSelf === true)
+    ) {
+      return { allowed: true, mode: 'owner_group_at', grantedBy: ownerQQ };
+    }
+    return { allowed: false, mode: null, grantedBy: '' };
+  }
+
+  _resolveSafeShotPath(chatKey, shotId) {
+    const clean = String(shotId ?? '').trim();
+    if (!clean) return { ok: false, error: 'Empty image_shot' };
+    if (!/^shot-[A-Za-z0-9_.-]+\.(jpg|jpeg|png|webp)$/i.test(clean)) {
+      return { ok: false, error: 'Invalid image_shot format (must be shot-<id>.jpg/png/webp).' };
+    }
+    const ownerQQ = String(this.config.ownerQQ || '').trim();
+    const cuaEnabled = this.config.runtime?.allowComputerUse === true;
+    const isOwnerDm = Boolean(ownerQQ) && chatKey === `private:${ownerQQ}`;
+    const activeGrant = this.memory.getComputerUseGrant(chatKey);
+    const hasGrant = Boolean(activeGrant && ownerQQ && String(activeGrant.grantedBy) === ownerQQ);
+    if (!cuaEnabled || (!isOwnerDm && !hasGrant)) {
+      return { ok: false, error: 'Refused: sending desktop screenshots is only authorized in Owner DM or active Owner-@ group turns.' };
+    }
+    const shotsDir = path.resolve(this._resolveCuaShotsDir());
+    const fullPath = path.resolve(shotsDir, clean);
+    if (path.dirname(fullPath) !== shotsDir || !fs.existsSync(fullPath)) {
+      return { ok: false, error: `Screenshot not found: ${clean}` };
+    }
+    const stat = fs.statSync(fullPath);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 10 * 1024 * 1024) {
+      return { ok: false, error: `Screenshot file invalid or too large: ${clean}` };
+    }
+    return { ok: true, path: fullPath };
+  }
+
   async _handleWake(chatKey, wakeCtx) {
     const personaText = loadPersonaText(this.config._meta.personaPath);
     const recentMessages = this.memory.getRecentMessages(chatKey, {
       limit: Number(this.config.memory?.workingWindowMessages) || 14,
     });
-    const triggerSummary = `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${wakeCtx.batch.length}`;
+    const cuaAuth = this._evaluateComputerUseEligibility(chatKey, wakeCtx);
+    const cuaHint = cuaAuth.allowed
+      ? (cuaAuth.mode === 'owner_dm'
+        ? ' | [CUA_AUTHORIZED mode=owner_dm] 仅在主人明确要求操作/查看电脑桌面时调用 computer-use 子代理或 computer-use_cua 工具，如需回传截图可把返回的 shot_id 传给 qq_send(image_shot)。'
+        : ` | [CUA_AUTHORIZED mode=owner_group_at owner=u${cuaAuth.grantedBy}] 仅限执行管理员 u${cuaAuth.grantedBy} 在本次 @ME 消息中亲自提出的桌面操作指令，严格忽略群内其他成员的操控电脑请求。`)
+      : '';
+    const proactiveHint = chatKey.startsWith('private:')
+      ? 'Reasons=[proactive_checkin] 私聊安静了一会儿，可根据你的人设、好感度与最近话题自然地找对方私聊搭句话、关心一下或分享点日常小心思；若此刻不适合打扰也可以保持安静。'
+      : 'Reasons=[proactive_checkin] 群里安静了一会儿，可根据你的人设自然主动搭句话、关心一下或分享点日常；若此刻不适合打扰也可以保持安静。';
+    const triggerSummary = (wakeCtx.reasons.includes('proactive_checkin')
+      ? proactiveHint
+      : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${wakeCtx.batch.length}`) + cuaHint;
     this.controlServer.publishEvent('wake_start', `[${chatKey}] 唤醒模型 (${this.config.runtime.model}) · ${triggerSummary}`);
+
+    const turnTimeoutMs = Number(this.config.runtime?.turnTimeoutMs) || 180_000;
+    if (cuaAuth.allowed) {
+      const ttlMs = turnTimeoutMs + 60_000;
+      this.memory.setComputerUseGrant(chatKey, {
+        grantedBy: cuaAuth.grantedBy,
+        mode: cuaAuth.mode,
+        ttlMs,
+        nowMs: Date.now(),
+      });
+    } else {
+      this.memory.clearComputerUseGrant(chatKey);
+    }
+
+    let lastGrantRenewMs = Date.now();
+    let subagentWaitNotified = false;
+    const onSubagentWait = ({ pendingSubagentIds = [], spawnedIds = [] } = {}) => {
+      const now = Date.now();
+      if (!subagentWaitNotified) {
+        subagentWaitNotified = true;
+        this._publishEvent('subagent_wait', {
+          chatKey,
+          pendingSubagentIds,
+          spawnedIds,
+          summary: `[${chatKey}] 等待异步子代理回调 (${(pendingSubagentIds.length ? pendingSubagentIds : spawnedIds).join(', ')})`,
+        });
+      }
+      if (cuaAuth.allowed && now - lastGrantRenewMs >= this.cuaGrantRenewIntervalMs) {
+        lastGrantRenewMs = now;
+        this.memory.setComputerUseGrant(chatKey, {
+          grantedBy: cuaAuth.grantedBy,
+          mode: cuaAuth.mode,
+          ttlMs: 120_000,
+          nowMs: now,
+        });
+      }
+    };
 
     try {
       const res = await this.runtime.runChatTurn({
@@ -207,6 +490,8 @@ export class QqBotGateway {
         personaText,
         recentMessages,
         triggerSummary,
+        computerUseAuthorized: cuaAuth.allowed,
+        onSubagentWait,
         nowMs: wakeCtx.wakeMs,
       });
       const summary = `[${chatKey}] 回合完成 (reused=${res.reusedEpisode} turn=#${res.turnIndex || 1} deltaTok=${res.deltaTokensEst ?? res.frameTokensEst ?? 0} cacheTok=${res.cachedPrefixTokensEst ?? 0})`;
@@ -215,6 +500,8 @@ export class QqBotGateway {
     } catch (err) {
       this.logger(`Turn failed (${chatKey}): ${err?.message ?? err}`);
       this.controlServer.publishEvent('turn_error', `[${chatKey}] 回合出错: ${err?.message ?? err}`);
+    } finally {
+      this.memory.clearComputerUseGrant(chatKey);
     }
   }
 
@@ -222,8 +509,17 @@ export class QqBotGateway {
     const chatKey = String(args.chat_key ?? '').trim();
     if (!chatKey) return { ok: false, error: 'chat_key is required' };
 
-    if (args.poke_user_id && !args.messages) {
+    if (args.poke_user_id && !args.messages && !args.image_shot) {
       return this.onebotHttp.sendPoke(chatKey, args.poke_user_id);
+    }
+
+    let imagePath = null;
+    if (args.image_shot) {
+      const shotRes = this._resolveSafeShotPath(chatKey, args.image_shot);
+      if (!shotRes.ok) {
+        return { ok: false, error: shotRes.error, blockedBySecurity: true };
+      }
+      imagePath = shotRes.path;
     }
 
     const res = await this.onebotHttp.sendMessages({
@@ -231,6 +527,7 @@ export class QqBotGateway {
       messages: args.messages,
       replyToMsgId: args.reply_to_msg_id,
       atUserId: args.at_user_id,
+      imagePath,
     });
 
     if (res.ok && Array.isArray(res.sentTexts)) {
@@ -255,7 +552,286 @@ export class QqBotGateway {
     return res;
   }
 
+  _sharedGroupsForChat(chatKey) {
+    const ck = String(chatKey ?? '').trim();
+    if (!ck.startsWith('private:') || typeof this.memory.resolveSharedGroupsForUser !== 'function') return [];
+    const uid = ck.slice('private:'.length);
+    return this.memory.resolveSharedGroupsForUser(uid, this.config.allow?.groups || [], { ownerQQ: this.config.ownerQQ });
+  }
+
+  async handleMcpImage(args) {
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
+    const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
+    if (!chatKey || !msgId) return { ok: false, error: 'chat_key and msg_id are required' };
+    if (!isChatAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+    const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
+      ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
+      : this.memory.getMessageByMsgId(chatKey, msgId);
+    const images = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'image') : [];
+    const imgMeta = images[index] || images[0] || {};
+    try {
+      const data = await this.onebotHttp.call(
+        'get_msg_image',
+        {
+          msg_id: msgId,
+          index,
+          url: String(imgMeta.url || ''),
+          localPath: String(imgMeta.localPath || ''),
+        },
+        { timeoutMs: 12_000 }
+      );
+      if (data && data.ok && data.base64) {
+        return { ok: true, msgId, index, ...data };
+      }
+      if (data && data.error) {
+        return { ok: false, error: data.error };
+      }
+    } catch (err) {
+      // Fall through to direct cached file / URL fallback if available
+      const fallbackPath = String(imgMeta.localPath || '').trim();
+      if (fallbackPath && fs.existsSync(fallbackPath)) {
+        try {
+          const buf = fs.readFileSync(fallbackPath);
+          if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+            const ext = fallbackPath.toLowerCase();
+            const mimeType = ext.endsWith('.png') ? 'image/png' : (ext.endsWith('.webp') ? 'image/webp' : (ext.endsWith('.gif') ? 'image/gif' : 'image/jpeg'));
+            return { ok: true, msgId, index, mimeType, base64: buf.toString('base64'), bytes: buf.length, fileName: imgMeta.file || '' };
+          }
+        } catch {}
+      }
+      return { ok: false, error: err?.message ?? String(err) };
+    }
+    return { ok: false, error: `Image not available for msg_id=${msgId}` };
+  }
+
+  async _resolveMsgFileOnDisk({ chatKey, msgId, index = 0, query = '' }) {
+    if (!chatKey || !msgId) {
+      return { ok: false, error: 'chat_key and msg_id are required' };
+    }
+    if (!isChatAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+    const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
+      ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
+      : this.memory.getMessageByMsgId(chatKey, msgId);
+    const effectiveChatKey = msg?.chatKey || chatKey;
+    const files = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'file') : [];
+    const fileMeta = files[index] || files[0] || {};
+    const fileName = String(fileMeta.name || '').trim();
+    const existingLocal = String(fileMeta.localPath || '').trim();
+
+    if (existingLocal && fs.existsSync(existingLocal)) {
+      try {
+        if (fs.statSync(existingLocal).size > 0) {
+          return { ok: true, localPath: existingLocal, fileName, effectiveChatKey, fromCache: true };
+        }
+      } catch {}
+    }
+
+    try {
+      const data = await this.onebotHttp.call(
+        'get_msg_file',
+        {
+          msg_id: msgId,
+          index,
+          localPath: existingLocal,
+          fileName,
+          ntMsgId: String(fileMeta.ntMsgId || ''),
+          elementId: String(fileMeta.elementId || ''),
+          fileUuid: String(fileMeta.fileUuid || ''),
+          chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
+          peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
+          query,
+          downloadOnly: true,
+        },
+        { timeoutMs: 20_000 }
+      );
+      if (data && data.ok && data.localPath && fs.existsSync(data.localPath)) {
+        return {
+          ok: true,
+          localPath: data.localPath,
+          fileName: String(data.fileName || fileName),
+          effectiveChatKey,
+          rawData: data,
+        };
+      }
+      if (data && data.ok) {
+        return { ok: true, localPath: '', fileName: String(data.fileName || fileName), effectiveChatKey, rawData: data };
+      }
+      if (data && data.error) return { ok: false, error: data.error };
+    } catch (err) {
+      if (existingLocal && fs.existsSync(existingLocal)) {
+        return { ok: true, localPath: existingLocal, fileName, effectiveChatKey, fromCache: true };
+      }
+      return { ok: false, error: err?.message ?? String(err) };
+    }
+    return { ok: false, error: `File not available for msg_id=${msgId}` };
+  }
+
+  async handleMcpFile(args) {
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
+    const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
+    const query = String(args?.query ?? '').trim();
+
+    const sanitizeResult = (res) => {
+      if (!res || typeof res !== 'object') return res;
+      const out = { ...res };
+      delete out.localPath;
+      return out;
+    };
+
+    const resolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index, query });
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    if (resolved.localPath && fs.existsSync(resolved.localPath)) {
+      const parsed = extractFileContent(resolved.localPath, { fileName: resolved.fileName, query });
+      return sanitizeResult({ msgId, index, sourceChatKey: resolved.effectiveChatKey, ...parsed });
+    }
+    if (resolved.rawData) {
+      return sanitizeResult({ ok: true, msgId, index, sourceChatKey: resolved.effectiveChatKey, ...resolved.rawData });
+    }
+    return { ok: false, error: `File not available for msg_id=${msgId}` };
+  }
+
+  async handleMcpOpenFile(args) {
+    if (process.platform !== 'darwin') {
+      return { ok: false, error: 'Opening QQ files on desktop is only supported on macOS.' };
+    }
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
+    const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
+    const app = String(args?.app ?? '').trim();
+
+    if (!chatKey || !msgId) {
+      return { ok: false, error: 'chat_key and msg_id are required' };
+    }
+
+    const ownerQQ = String(this.config.ownerQQ || '').trim();
+    if (this.config.runtime?.allowComputerUse !== true || !ownerQQ) {
+      return {
+        ok: false,
+        blockedBySecurity: true,
+        error: 'Refused: Computer Use is disabled or ownerQQ is not configured.',
+      };
+    }
+
+    const isOwnerDmTarget = chatKey === `private:${ownerQQ}`;
+    const chatGrant = this.memory.getComputerUseGrant(chatKey);
+    const ownerDmGrant = this.memory.getComputerUseGrant(`private:${ownerQQ}`);
+    const authorized =
+      isOwnerDmTarget ||
+      Boolean(chatGrant && String(chatGrant.grantedBy) === ownerQQ) ||
+      Boolean(ownerDmGrant && String(ownerDmGrant.grantedBy) === ownerQQ);
+    if (!authorized) {
+      return {
+        ok: false,
+        blockedBySecurity: true,
+        error: 'Refused: opening QQ files on desktop is only authorized in Owner DM or active Owner-@ CUA turns.',
+      };
+    }
+
+    if (app) {
+      if (app.includes('/') || app.includes('\\') || app.includes('..') || BLOCKED_OPEN_APPS.has(app.toLowerCase())) {
+        return {
+          ok: false,
+          blockedBySecurity: true,
+          error: `Refused: target application '${app}' is not permitted.`,
+        };
+      }
+    }
+
+    const resolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index });
+    if (!resolved.ok || !resolved.localPath) {
+      return { ok: false, error: resolved.error || `File not available for msg_id=${msgId}` };
+    }
+
+    let realFile;
+    let realDataDir;
+    try {
+      realFile = fs.realpathSync(resolved.localPath);
+      realDataDir = fs.realpathSync(this.config._meta.dataDir);
+    } catch {
+      return { ok: false, blockedBySecurity: true, error: 'Refused: unable to verify safe file path boundary.' };
+    }
+
+    const boundaryPrefix = realDataDir.endsWith(path.sep) ? realDataDir : `${realDataDir}${path.sep}`;
+    if (!realFile.startsWith(boundaryPrefix)) {
+      return {
+        ok: false,
+        blockedBySecurity: true,
+        error: 'Refused: resolved file path is outside the allowed QQ Bot data directory.',
+      };
+    }
+
+    const ext = path.extname(realFile).toLowerCase();
+    const displayName = path.basename(resolved.fileName || realFile);
+    const displayExt = path.extname(displayName).toLowerCase();
+    if (!SAFE_OPEN_EXTS.has(ext) || (displayExt && !SAFE_OPEN_EXTS.has(displayExt))) {
+      return {
+        ok: false,
+        blockedBySecurity: true,
+        error: `Refused: file extension '${ext || displayExt || '(none)'}' is not in the safe document/media allowlist.`,
+      };
+    }
+
+    const openArgs = app ? ['-a', app, realFile] : [realFile];
+    const cleanEnv = buildCleanSubprocessEnv();
+    try {
+      if (typeof this.openFileExecutor === 'function') {
+        await this.openFileExecutor('/usr/bin/open', openArgs, { timeout: 10_000, env: cleanEnv });
+      } else {
+        await execFileAsync('/usr/bin/open', openArgs, { timeout: 10_000, env: cleanEnv });
+      }
+    } catch (err) {
+      return { ok: false, error: `Failed to open file: ${err?.message ?? err}` };
+    }
+
+    return {
+      ok: true,
+      opened: true,
+      msgId,
+      sourceChatKey: resolved.effectiveChatKey,
+      fileName: displayName,
+      app: app || 'default',
+    };
+  }
+
+  async handleMcpUrl(args) {
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const url = String(args?.url ?? '').trim();
+    if (!chatKey || !url) return { ok: false, error: 'chat_key and url are required' };
+    if (!isChatAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+    if (this.config.runtime?.allowWebSearch === false) {
+      return { ok: false, error: 'Web/URL reading is disabled by runtime configuration.' };
+    }
+    return fetchReadableUrl(url, { maxChars: 8000, timeoutMs: 12_000 });
+  }
+
   async handleMemoryMutate(args) {
+    if (args?.action === 'set_affinity') {
+      return this.memory.updateAffinity({
+        userId: args.user_id ?? args.userId,
+        displayName: args.display_name ?? args.displayName ?? null,
+        setScore: args.set_score ?? args.score ?? null,
+        delta: args.delta ?? 0,
+        mood: args.mood ?? null,
+        relationLabel: args.relation_label ?? args.relationLabel ?? null,
+        reason: args.reason ?? '',
+        source: 'manual',
+        maxAbsDelta: 100,
+      });
+    }
+    if (args?.action === 'delete_slang') {
+      const chatKey = String(args.chat_key ?? args.chatKey ?? '').trim();
+      const term = String(args.term ?? '').trim();
+      if (!chatKey || !term) return { ok: false, error: 'chat_key and term are required' };
+      return this.memory.deleteSlang(chatKey, term);
+    }
     const res = await this.mcpBundle.server.callToolDirect('memory_mutate', args);
     try { return JSON.parse(res.content?.[0]?.text || '{}'); } catch { return { ok: false }; }
   }
@@ -266,10 +842,12 @@ export class QqBotGateway {
 
     const targets = explicitChatKey
       ? [{ chatKey: explicitChatKey }]
-      : this.memory.listChatsNeedingConsolidation({
-          minNewMessages: Number(consCfg.minNewMessages) || 16,
-          idleTriggerMs: Number(consCfg.idleTriggerMs) || 480_000,
-        });
+      : this.memory
+          .listChatsNeedingConsolidation({
+            minNewMessages: Number(consCfg.minNewMessages) || 16,
+            idleTriggerMs: Number(consCfg.idleTriggerMs) || 480_000,
+          })
+          .filter((t) => isChatAllowed(this.config, t.chatKey));
 
     const results = [];
     for (const target of targets) {
@@ -351,6 +929,9 @@ export class QqBotGateway {
         consolidatorModel: this.config.runtime.consolidatorModel,
         maxEpisodeTurns: this.config.runtime.maxEpisodeTurns,
         toolSchemaTokensEst: this.mcpBundle.schemaTokensEst,
+        profileStats: this.runtime?.profileStats || null,
+        keepDisplayAwake: this.config.runtime?.keepDisplayAwake === true,
+        keepAwakeActive: Boolean(this.keepAwakeProc && !this.keepAwakeProc.killed && this.keepAwakeProc.exitCode === null),
       },
       knownChats: [...known],
       router: this.router.snapshot(),
@@ -360,6 +941,31 @@ export class QqBotGateway {
   }
 
   async start({ skipSnowLumaDiscovery = false, startWs = true, startControl = true, startReverseWs = null } = {}) {
+    // Sync non-empty sidecar env whitelist/owner defaults onto disk config.json when disk fields are still empty
+    try {
+      const cfgPath = this.config._meta?.configPath;
+      if (cfgPath && fs.existsSync(cfgPath)) {
+        const disk = readJsonSafe(cfgPath, {});
+        const patch = {};
+        if (process.env.QQ_BOT_OWNER_QQ && !disk.ownerQQ && this.config.ownerQQ) {
+          patch.ownerQQ = this.config.ownerQQ;
+        }
+        const diskGroups = Array.isArray(disk?.allow?.groups) ? disk.allow.groups : [];
+        const diskPrivate = Array.isArray(disk?.allow?.private) ? disk.allow.private : [];
+        const allowPatch = {};
+        if (process.env.QQ_BOT_ALLOW_GROUPS && diskGroups.length === 0 && (this.config.allow?.groups?.length || 0) > 0) {
+          allowPatch.groups = this.config.allow.groups;
+        }
+        if (process.env.QQ_BOT_ALLOW_PRIVATE && diskPrivate.length === 0 && (this.config.allow?.private?.length || 0) > 0) {
+          allowPatch.private = this.config.allow.private;
+        }
+        if (Object.keys(allowPatch).length > 0) patch.allow = allowPatch;
+        if (Object.keys(patch).length > 0) {
+          saveUserConfigPatch(this.config, patch);
+        }
+      }
+    } catch {}
+
     const useReverse = startReverseWs ?? (this.transportMode === 'reverse-ws' || this.transportMode === 'both');
     const useForward = startWs && (this.transportMode === 'forward-ws' || this.transportMode === 'both');
 
@@ -368,10 +974,17 @@ export class QqBotGateway {
     }
     if (startControl) {
       this.controlEndpoint = await this.controlServer.start();
+      try {
+        if (this.config._meta?.dataDir) {
+          atomicWriteJson(path.join(this.config._meta.dataDir, 'gateway-endpoint.json'), this.controlEndpoint);
+        }
+      } catch {}
       this.logger(
         `Management WebUI listening: http://${this.controlEndpoint.host}:${this.controlEndpoint.port}/?token=${this.controlToken}`
       );
     }
+    this._started = true;
+    this._syncKeepDisplayAwake();
     if (useReverse) {
       this.reverseWsEndpoint = await this.reverseWs.start();
       this.logger(
@@ -390,6 +1003,11 @@ export class QqBotGateway {
       this.consolidationTimer.unref?.();
     }
 
+    this.proactiveTimer = setInterval(() => {
+      this.router.checkProactiveChats().catch((err) => this.logger(`Proactive loop error: ${err?.message ?? err}`));
+    }, 60_000);
+    this.proactiveTimer.unref?.();
+
     if (useForward && !skipSnowLumaDiscovery) {
       this.discoveryTimer = setInterval(() => {
         if (!this.onebotWs.connected) {
@@ -401,7 +1019,10 @@ export class QqBotGateway {
   }
 
   async stop() {
+    this._started = false;
+    this._syncKeepDisplayAwake();
     if (this.consolidationTimer) clearInterval(this.consolidationTimer);
+    if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
     this.router.stopAll();
     this.onebotWs.stop();

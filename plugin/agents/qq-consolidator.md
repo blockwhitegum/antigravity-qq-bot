@@ -3,7 +3,7 @@ name: qq-consolidator
 description: Low-hallucination sleep-time background memory consolidator running on Gemini Helium (Medium) that distills raw QQ chat batches into grounded bi-temporal facts, speaker cards, and capped core blocks.
 mainAgent: false
 subagent: true
-model: gemini-helium-medium
+model: flash_lite
 excludeDefaultComponents: true
 inheritCustomizations: false
 inheritMcp: true

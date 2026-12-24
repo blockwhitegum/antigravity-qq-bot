@@ -43,7 +43,7 @@ export function buildConsolidationPrompt({
     `2. If a new fact contradicts an existing fact ID below, pass supersede_id=<old_id> (bi-temporal update).`,
     `3. Write ONE concise episode summary (kind=episode, <=120 chars) if meaningful topics occurred.`,
     `4. Refresh speaker cards only when genuinely new lasting traits emerged (STRICT <=${budgets.speakerCardChars} chars each).`,
-    `5. Refresh group_core only if active group vibe/plans changed (STRICT <=${budgets.groupCoreChars} chars).`,
+    `5. Refresh group_core only if active group vibe/plans changed (STRICT <=${budgets.groupCoreChars} chars). Never write temporary tool/permission errors or false capability limits (e.g. 'cannot read group chat from DM' or 'screenshot failed') into group_core.`,
     `6. Do NOT call qq_send. Finish after memory_mutate calls.`,
     ``,
     `[CURRENT_GROUP_CORE ${groupCore.chars}/${groupCore.maxChars}c]`,

@@ -132,7 +132,15 @@ export function parseOneBotMessage(event, selfId = '') {
       } else if (type === 'reply') {
         if (data.id != null) replyToMsgId = String(data.id);
       } else if (type === 'image') {
-        media.push({ type: 'image', summary: data.summary || '', file: data.file || '' });
+        media.push({
+          type: 'image',
+          summary: data.summary || '',
+          file: data.file || '',
+          url: data.url || '',
+          localPath: data.sourcePath || data.thumbPath || data.localPath || '',
+          md5: data.md5 || '',
+          elementId: data.elementId || '',
+        });
         parts.push(data.summary ? `[图片:${data.summary}]` : '[图片]');
       } else if (type === 'face') {
         media.push({ type: 'face', id: data.id });
@@ -148,8 +156,17 @@ export function parseOneBotMessage(event, selfId = '') {
         media.push({ type: 'video', file: data.file || '' });
         parts.push('[视频]');
       } else if (type === 'file') {
-        media.push({ type: 'file', name: data.name || data.file || '' });
-        parts.push(`[文件:${data.name || ''}]`);
+        const fname = String(data.name || data.file || '').trim();
+        media.push({
+          type: 'file',
+          name: fname,
+          fileSize: Number(data.fileSize || 0) || 0,
+          localPath: String(data.localPath || ''),
+          fileUuid: String(data.fileUuid || ''),
+          elementId: String(data.elementId || ''),
+          ntMsgId: String(data.ntMsgId || ''),
+        });
+        parts.push(`[文件:${fname}]`);
       }
     }
   } else {

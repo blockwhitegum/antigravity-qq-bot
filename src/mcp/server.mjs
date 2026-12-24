@@ -2,13 +2,14 @@
 // Ultra-lean 5-tool MCP Server (`qq-hub`) for Antigravity QQ Bot.
 // Total schema footprint: ~650 tokens (vs ~14,000 tokens for 58 tools in legacy setups).
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadOrCreateControlToken } from '../config.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { formatCompactMessageLine } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
-import { SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { LeanMcpServer } from './jsonrpc-stdio.mjs';
 
@@ -20,34 +21,86 @@ export function createQqHubMcpServer({
   controlBaseUrl = null,
   controlToken = null,
 } = {}) {
-  const cfg = config || loadConfig();
-  const memory = memoryEngine || new CognitiveMemoryEngine(cfg._meta.dbPath, { budgets: cfg.memory.coreBudgets });
-  const token = controlToken ?? loadOrCreateControlToken(cfg);
-  const ctrlBase = controlBaseUrl ?? `http://${cfg.control.host}:${cfg.control.port}`;
+  const isPinnedConfig = Boolean(config);
+  let currentCfg = config || loadConfig();
+  const watchedConfigPath = isPinnedConfig ? '' : String(currentCfg?._meta?.configPath || '');
+  let lastMtimeMs = 0;
+  if (watchedConfigPath) {
+    try {
+      lastMtimeMs = fs.statSync(watchedConfigPath, { throwIfNoEntry: false })?.mtimeMs || 0;
+    } catch {}
+  }
 
+  const memory = memoryEngine || new CognitiveMemoryEngine(currentCfg._meta.dbPath, { budgets: currentCfg.memory.coreBudgets });
+  let cachedToken = controlToken ?? loadOrCreateControlToken(currentCfg);
   let directOnebot = onebotClient;
+
+  function getCfg() {
+    if (isPinnedConfig || !watchedConfigPath) return currentCfg;
+    try {
+      const st = fs.statSync(watchedConfigPath, { throwIfNoEntry: false });
+      const mtime = st?.mtimeMs || 0;
+      if (mtime > 0 && mtime !== lastMtimeMs) {
+        const reloaded = loadConfig(watchedConfigPath);
+        currentCfg = reloaded;
+        lastMtimeMs = mtime;
+        if (!controlToken) {
+          cachedToken = loadOrCreateControlToken(reloaded);
+        }
+        if (directOnebot) {
+          directOnebot.config = reloaded;
+          const fwd = reloaded.onebot?.forward ?? reloaded.snowluma ?? {};
+          if (typeof directOnebot.updateEndpoint === 'function') {
+            directOnebot.updateEndpoint({
+              httpUrl: fwd.httpUrl,
+              httpToken: fwd.httpToken,
+              wsToken: fwd.wsToken,
+            });
+          }
+        }
+      }
+    } catch {
+      // Keep last known good config if file is mid-write
+    }
+    return currentCfg;
+  }
+
   async function ensureOneBot() {
-    if (directOnebot) return directOnebot;
+    const cfg = getCfg();
+    if (directOnebot) {
+      directOnebot.config = cfg;
+      return directOnebot;
+    }
     const discovered = await discoverSnowLumaConnection(cfg.snowluma);
     directOnebot = new SafeOneBotHttpClient({
       config: cfg,
       httpUrl: discovered.httpUrl,
       httpToken: discovered.httpToken,
-      knownSecrets: [discovered.httpToken, discovered.wsToken, token, process.env.ANTIGRAVITY_CSRF_TOKEN].filter(Boolean),
+      knownSecrets: [discovered.httpToken, discovered.wsToken, cachedToken, process.env.ANTIGRAVITY_CSRF_TOKEN].filter(Boolean),
     });
     return directOnebot;
   }
 
-  async function tryGatewayRpc(endpoint, body) {
+  function sharedGroupsForChat(chatKey) {
+    const cfg = getCfg();
+    const ck = String(chatKey ?? '').trim();
+    if (!ck.startsWith('private:') || typeof memory.resolveSharedGroupsForUser !== 'function') return [];
+    const uid = ck.slice('private:'.length);
+    return memory.resolveSharedGroupsForUser(uid, cfg.allow?.groups || [], { ownerQQ: cfg.ownerQQ });
+  }
+
+  async function tryGatewayRpc(endpoint, body, { timeoutMs = 20_000 } = {}) {
+    const cfg = getCfg();
+    const ctrlBase = controlBaseUrl ?? `http://${cfg.control.host}:${cfg.control.port}`;
     try {
       const res = await controlFetch(`${ctrlBase}${endpoint}`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-qq-control-token': token,
+          'x-qq-control-token': cachedToken,
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
@@ -55,7 +108,10 @@ export function createQqHubMcpServer({
       }
       const data = await res.json();
       return { reached: true, data };
-    } catch {
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        return { reached: true, data: { ok: false, error: `Gateway RPC timed out after ${Math.round(timeoutMs / 1000)}s` } };
+      }
       return { reached: false };
     }
   }
@@ -66,18 +122,19 @@ export function createQqHubMcpServer({
     instructions: 'Lean QQ chat & 4-tier cognitive memory hub. Use qq_send to speak in QQ; use memory_recall/memory_mutate for durable memory.',
   });
 
-  // 1. Unified Send Tool (plain text, burst, reply, @mention, poke)
+  // 1. Unified Send Tool (plain text, burst, reply, @mention, poke, CUA shot)
   server.registerTool({
     name: 'qq_send',
-    description: 'Send plain-text bubble(s) or poke to whitelisted QQ chat. No Markdown.',
+    description: 'Send text, shot, or poke to QQ.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        messages: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 5 }] },
+        messages: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
         reply_to_msg_id: { type: 'string' },
         at_user_id: { type: 'string' },
         poke_user_id: { type: 'string' },
+        image_shot: { type: 'string' },
       },
       required: ['chat_key'],
       additionalProperties: false,
@@ -85,11 +142,11 @@ export function createQqHubMcpServer({
     handler: async (args) => {
       const chatKey = String(args.chat_key ?? '').trim();
       if (!chatKey) return { ok: false, error: 'chat_key is required' };
-      const viaGw = await tryGatewayRpc('/api/mcp/send', args);
+      const viaGw = await tryGatewayRpc('/api/mcp/send', args, { timeoutMs: args.image_shot ? 35_000 : 20_000 });
       if (viaGw.reached) return viaGw.data;
 
       const client = await ensureOneBot();
-      if (args.poke_user_id && !args.messages) {
+      if (args.poke_user_id && !args.messages && !args.image_shot) {
         return client.sendPoke(chatKey, args.poke_user_id);
       }
       const res = await client.sendMessages({
@@ -118,26 +175,33 @@ export function createQqHubMcpServer({
     },
   });
 
-  // 2. On-Demand Deeper Context Tool
+  // 2. On-Demand Deeper Context Tool (history, members, forward, image, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Fetch older QQ history, members, message detail, or forward msg on demand.',
+    description: 'Fetch history, members, detail, forward, image, file, URL.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward'] },
-        limit: { type: 'integer', minimum: 1, maximum: 50 },
+        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'file', 'url'] },
+        limit: { type: 'integer' },
         before_seq: { type: 'integer' },
         msg_id: { type: 'string' },
         forward_id: { type: 'string' },
+        index: { type: 'integer' },
+        url: { type: 'string' },
+        query: { type: 'string' },
       },
       required: ['chat_key', 'action'],
       additionalProperties: false,
     },
     handler: async (args) => {
+      const cfg = getCfg();
       const chatKey = String(args.chat_key ?? '').trim();
       const action = String(args.action ?? '');
+      if (!isChatAllowed(cfg, chatKey)) {
+        return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
       if (action === 'history') {
         const rows = memory.getRecentMessages(chatKey, {
           limit: args.limit ?? 20,
@@ -151,7 +215,9 @@ export function createQqHubMcpServer({
         };
       }
       if (action === 'message_detail') {
-        const msg = memory.getMessageByMsgId(chatKey, args.msg_id);
+        const msg = typeof memory.resolveMessageAcrossChats === 'function'
+          ? memory.resolveMessageAcrossChats(chatKey, args.msg_id, sharedGroupsForChat(chatKey))
+          : memory.getMessageByMsgId(chatKey, args.msg_id);
         return msg ? { ok: true, message: msg } : { ok: false, error: 'Message not found in archive' };
       }
       if (action === 'members') {
@@ -171,6 +237,69 @@ export function createQqHubMcpServer({
         const data = await client.getForwardMessage(chatKey, args.forward_id);
         return { ok: true, forward: data };
       }
+      if (action === 'image') {
+        const msgId = String(args.msg_id ?? '').trim();
+        if (!msgId) return { ok: false, error: 'msg_id is required for action=image' };
+        const viaGw = await tryGatewayRpc('/api/mcp/image', {
+          chat_key: chatKey,
+          msg_id: msgId,
+          index: args.index ?? 0,
+        });
+        if (!viaGw.reached) {
+          return { ok: false, error: 'Gateway is not running; cannot fetch QQ image.' };
+        }
+        const data = viaGw.data || {};
+        if (!data.ok || !data.base64) {
+          return { ok: false, error: data.error || 'Image unavailable' };
+        }
+        return {
+          _mcpContent: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                chat_key: chatKey,
+                msg_id: msgId,
+                mimeType: data.mimeType || 'image/jpeg',
+                bytes: data.bytes || 0,
+                fileName: data.fileName || '',
+              }),
+            },
+            {
+              type: 'image',
+              data: data.base64,
+              mimeType: data.mimeType || 'image/jpeg',
+            },
+          ],
+          isError: false,
+        };
+      }
+      if (action === 'file') {
+        const msgId = String(args.msg_id ?? '').trim();
+        if (!msgId) return { ok: false, error: 'msg_id is required for action=file' };
+        const viaGw = await tryGatewayRpc('/api/mcp/file', {
+          chat_key: chatKey,
+          msg_id: msgId,
+          index: args.index ?? 0,
+          query: args.query ?? '',
+        });
+        if (!viaGw.reached) {
+          return { ok: false, error: 'Gateway is not running; cannot read QQ file.' };
+        }
+        return viaGw.data;
+      }
+      if (action === 'url') {
+        const targetUrl = String(args.url ?? '').trim();
+        if (!targetUrl) return { ok: false, error: 'url is required for action=url' };
+        const viaGw = await tryGatewayRpc('/api/mcp/url', {
+          chat_key: chatKey,
+          url: targetUrl,
+        });
+        if (!viaGw.reached) {
+          return { ok: false, error: 'Gateway is not running; cannot read URL.' };
+        }
+        return viaGw.data;
+      }
       return { ok: false, error: `Unsupported action: ${action}` };
     },
   });
@@ -178,7 +307,7 @@ export function createQqHubMcpServer({
   // 3. Hybrid Cognitive Memory Recall Tool
   server.registerTool({
     name: 'memory_recall',
-    description: 'Hybrid recall of facts, member traits, episodes, or raw QQ logs.',
+    description: 'Recall facts, traits, logs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -188,14 +317,20 @@ export function createQqHubMcpServer({
         kinds: { type: 'array', items: { type: 'string' } },
         include_raw_messages: { type: 'boolean' },
         include_historical: { type: 'boolean' },
-        limit: { type: 'integer', minimum: 1, maximum: 12 },
+        limit: { type: 'integer' },
       },
       required: ['chat_key', 'query'],
       additionalProperties: false,
     },
     handler: async (args) => {
+      const cfg = getCfg();
+      const chatKey = String(args.chat_key ?? '').trim();
+      if (!isChatAllowed(cfg, chatKey)) {
+        return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
       const res = memory.recall({
-        chatKey: args.chat_key,
+        chatKey,
+        extraScopes: sharedGroupsForChat(chatKey),
         query: args.query,
         userId: args.user_id ?? null,
         kinds: args.kinds ?? null,
@@ -207,19 +342,19 @@ export function createQqHubMcpServer({
     },
   });
 
-  // 4. Hermes + Mem0 + Graphiti Structured Memory Mutation Tool
+  // 4. Hermes + Mem0 + Graphiti Structured Memory & Affinity Mutation Tool
   server.registerTool({
     name: 'memory_mutate',
-    description: 'Upsert/supersede/forget facts, update capped core blocks, speaker cards, or slang.',
+    description: 'Mutate facts, blocks, cards, slang, affinity.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['upsert_fact', 'forget_fact', 'set_core_block', 'set_speaker_card', 'upsert_slang'] },
+        action: { type: 'string', enum: ['upsert_fact', 'forget_fact', 'set_core_block', 'set_speaker_card', 'upsert_slang', 'update_affinity'] },
         entity_id: { type: 'string' },
         kind: { type: 'string', enum: ['fact', 'preference', 'event', 'relationship', 'impression', 'episode', 'slang'] },
         content: { type: 'string' },
-        salience: { type: 'number', minimum: 0.1, maximum: 1.0 },
+        salience: { type: 'number' },
         supersede_id: { type: 'string' },
         memory_id: { type: 'string' },
         block_name: { type: 'string', enum: ['group_core', 'working_notes'] },
@@ -228,13 +363,21 @@ export function createQqHubMcpServer({
         display_name: { type: 'string' },
         term: { type: 'string' },
         meaning: { type: 'string' },
+        delta: { type: 'number' },
+        mood: { type: 'string' },
+        relation_label: { type: 'string' },
+        reason: { type: 'string' },
       },
       required: ['chat_key', 'action'],
       additionalProperties: false,
     },
     handler: async (args) => {
+      const cfg = getCfg();
       const chatKey = String(args.chat_key ?? '').trim();
       const action = String(args.action ?? '');
+      if (!isChatAllowed(cfg, chatKey)) {
+        return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
       if (action === 'upsert_fact') {
         return memory.upsertFact({
           scope: chatKey,
@@ -264,21 +407,33 @@ export function createQqHubMcpServer({
       if (action === 'upsert_slang') {
         return memory.upsertSlang(chatKey, args.term, args.meaning);
       }
+      if (action === 'update_affinity') {
+        return memory.updateAffinity({
+          userId: args.user_id,
+          displayName: args.display_name || null,
+          delta: args.delta ?? 0,
+          mood: args.mood || null,
+          relationLabel: args.relation_label ?? null,
+          reason: args.reason || args.content || '',
+          source: 'llm',
+          maxAbsDelta: 5,
+        });
+      }
       return { ok: false, error: `Unknown memory_mutate action: ${action}` };
     },
   });
 
-  // 5. Instant Passive-Listening Hint Tool (replaces 5-minute LLM polling loops!)
+  // 5. Instant Passive-Listening Hint Tool
   server.registerTool({
     name: 'qq_sleep_hint',
-    description: 'Set passive-listening mode (active/normal/quiet), mute_minutes, or watch_user_ids. Instant.',
+    description: 'Set mode, mute, watch list.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
         mode: { type: 'string', enum: ['active', 'normal', 'quiet'] },
-        mute_minutes: { type: 'number', minimum: 0, maximum: 1440 },
-        watch_user_ids: { type: 'array', items: { type: 'string' }, maxItems: 20 },
+        mute_minutes: { type: 'number' },
+        watch_user_ids: { type: 'array', items: { type: 'string' } },
       },
       required: ['chat_key'],
       additionalProperties: false,
