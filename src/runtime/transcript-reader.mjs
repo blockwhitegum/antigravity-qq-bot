@@ -34,22 +34,35 @@ function readJsonlLines(filePath) {
   return out;
 }
 
+function isTurnStartStep(step) {
+  if (!step) return false;
+  if (step.type === 'USER_INPUT') return true;
+  if (
+    step.type === 'SYSTEM_MESSAGE' &&
+    typeof step.content === 'string' &&
+    step.content.includes('[DELTA chat=')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function sliceTurnSteps(compactSteps, turnIndex = null) {
-  const userIndices = [];
+  const turnIndices = [];
   compactSteps.forEach((s, i) => {
-    if (s.type === 'USER_INPUT') userIndices.push(i);
+    if (isTurnStartStep(s)) turnIndices.push(i);
   });
 
   let startIdx = 0;
   let endIdx = compactSteps.length;
-  if (userIndices.length > 0) {
+  if (turnIndices.length > 0) {
     const requested = turnIndex === null || turnIndex === undefined ? null : Number(turnIndex);
     const slot =
-      requested !== null && Number.isFinite(requested) && requested >= 1 && userIndices.length >= requested
+      requested !== null && Number.isFinite(requested) && requested >= 1 && turnIndices.length >= requested
         ? requested - 1
-        : userIndices.length - 1;
-    startIdx = userIndices[slot];
-    endIdx = slot + 1 < userIndices.length ? userIndices[slot + 1] : compactSteps.length;
+        : turnIndices.length - 1;
+    startIdx = turnIndices[slot];
+    endIdx = slot + 1 < turnIndices.length ? turnIndices[slot + 1] : compactSteps.length;
   }
 
   return compactSteps.slice(startIdx, endIdx);

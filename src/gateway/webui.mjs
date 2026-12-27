@@ -147,6 +147,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
         <input id="chatKey" list="knownChats" value="${safeDefault}" style="width:210px" onchange="refreshAll()" />
         <datalist id="knownChats"></datalist>
         <button class="btn sec" onclick="refreshAll()">刷新数据</button>
+        <button class="btn sec" onclick="runSelfCheckNow()">🩺 一键自检</button>
       </div>
       <div class="row">
         <button class="btn sec" onclick="switchTab('qqlogin')">🐧 扫码登录</button>
@@ -166,6 +167,14 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
           <div class="kpi"><div class="v" id="kMsgs">-</div><div class="l">归档消息 / 待整理</div></div>
           <div class="kpi"><div class="v" id="kFacts">-</div><div class="l">有效事实 / 历史替代</div></div>
           <div class="kpi"><div class="v" id="kMembers">-</div><div class="l">群友画像 / 已见成员</div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:14px">
+          <h3>
+            <span>🩺 全链路主动自检与自动自愈 (每 60 秒自动巡检 · 0 Token)</span>
+            <button class="btn sec" onclick="runSelfCheckNow()">立即自检并自动修复</button>
+          </h3>
+          <pre class="code" id="selfCheckBox" style="max-height:190px">正在执行首次全链路巡检...</pre>
         </div>
 
         <div class="grid2">
@@ -418,7 +427,9 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <label class="muted">允许群白名单（英文逗号分隔，留空拒绝所有群）</label>
             <input id="cfgAllowGroups" class="mt8" placeholder="例如: 123456789, 987654321" />
             <label class="muted mt12" style="display:block">允许私聊白名单（英文逗号分隔）</label>
-            <input id="cfgAllowPrivate" class="mt8" placeholder="留空则不接私聊" />
+            <input id="cfgAllowPrivate" class="mt8" placeholder="留空则仅允许管理员私聊" />
+            <label class="muted mt12" style="display:block">群友黑名单（不回复指定 QQ 号消息，即使群内 @ 也不理会，逗号分隔）</label>
+            <input id="cfgDenyUsers" class="mt8" placeholder="例如: 111111111, 222222222" />
             <div class="row mt12">
               <div style="flex:1">
                 <label class="muted">管理员 QQ (ownerQQ)</label>
@@ -580,6 +591,9 @@ function renderNtqq(st) {
     online: ['teal', '已在线'],
     qr_ready: ['amber', '待扫码'],
     qr_scanned: ['amber', '已扫码待确认'],
+    qr_expired: ['amber', '二维码过期'],
+    reconnecting: ['amber', '断线重连中'],
+    kicked: ['rose', '登录已失效'],
     logging_in: ['amber', '登录中'],
     session_init: ['amber', '初始化会话'],
     error: ['rose', '异常'],
@@ -675,8 +689,22 @@ async function refreshAll() {
   document.getElementById('lblModel').textContent = st.runtime?.model || 'gemini-helium-high';
   document.getElementById('lblTransport').textContent = 'mode: ' + (ob.transport || 'auto');
 
+  const knownList = st.knownChats || [];
   const dl = document.getElementById('knownChats');
-  dl.innerHTML = (st.knownChats || []).map((c) => '<option value="' + esc(c) + '"></option>').join('');
+  dl.innerHTML = knownList.map((c) => '<option value="' + esc(c) + '"></option>').join('');
+  const ckInput = document.getElementById('chatKey');
+  if (ckInput && ckInput.value === 'group:123456789' && knownList.length > 0 && !knownList.includes('group:123456789')) {
+    ckInput.value = st.activeChatKey || knownList[0];
+  }
+
+  if (Array.isArray(st.recentEvents) && st.recentEvents.length > 0) {
+    const feedEl = document.getElementById('liveFeed');
+    if (feedEl && feedEl.textContent.includes('等待实时事件')) {
+      feedEl.innerHTML = st.recentEvents.slice().reverse().map((ev) =>
+        '<div class="feed-item"><span class="muted">' + esc(fmtTime(ev.tsMs)) + '</span><span class="tag">' + esc(ev.type) + '</span><span>' + esc(ev.summary) + '</span></div>'
+      ).join('');
+    }
+  }
 
   const mem = st.memory || {};
   const t = mem.telemetry || {};
@@ -693,9 +721,39 @@ async function refreshAll() {
   document.getElementById('kFacts').textContent = (mem.memories?.valid ?? 0) + ' / ' + (mem.memories?.historical ?? 0);
   document.getElementById('kMembers').textContent = (mem.members?.profiled ?? 0) + ' / ' + (mem.members?.seen ?? 0);
   document.getElementById('statusJson').textContent = JSON.stringify({ onebot: st.onebot, runtime: st.runtime, router: st.router }, null, 2);
+  renderSelfCheckReport(st.selfCheck);
 
   if (document.getElementById('tab-memory').classList.contains('active')) loadMemoryTab();
   if (document.getElementById('tab-traces').classList.contains('active')) loadTraces();
+}
+
+function renderSelfCheckReport(sc) {
+  const el = document.getElementById('selfCheckBox');
+  if (!el) return;
+  if (!sc || !Array.isArray(sc.checks)) {
+    el.textContent = '等待 60 秒自动巡检或点击右上角「立即自检并自动修复」...';
+    return;
+  }
+  const iconOf = (s) => s === 'ok' ? '✅' : (s === 'action_required' ? '🔑' : (s === 'warn' ? '⚠️' : '❌'));
+  const lines = [
+    '状态总览: ' + (sc.overall || 'unknown').toUpperCase() + '  |  巡检时间: ' + fmtTime(sc.tsMs) + '  |  ' + (sc.summary || ''),
+  ];
+  if (Array.isArray(sc.healedActions) && sc.healedActions.length > 0) {
+    lines.push('自动修复: ' + sc.healedActions.join('；'));
+  }
+  for (const c of sc.checks) {
+    lines.push(iconOf(c.status) + ' [' + c.title + '] ' + c.detail);
+  }
+  el.textContent = lines.join('\\n');
+}
+
+async function runSelfCheckNow() {
+  toast('正在执行 5 层全链路自检与自动修复...');
+  const sc = await api('/api/selfcheck', { method: 'POST', body: JSON.stringify({ autoHeal: true }) });
+  renderSelfCheckReport(sc);
+  await refreshAll();
+  await ntqqRefresh();
+  toast(sc.overall === 'healthy' ? '✅ 全链路 5 项自检全部通过！' : ('自检结果: ' + (sc.summary || sc.overall)));
 }
 
 async function loadTraces() {
@@ -1076,6 +1134,7 @@ async function loadSettingsTab() {
   document.getElementById('cfgReverseWsPath').value = c.onebot?.reverseWs?.path || '/onebot/v11/ws';
   document.getElementById('cfgAllowGroups').value = (c.allow?.groups || []).join(', ');
   document.getElementById('cfgAllowPrivate').value = (c.allow?.private || []).join(', ');
+  document.getElementById('cfgDenyUsers').value = (c.deny?.users || []).join(', ');
   document.getElementById('cfgOwnerQQ').value = c.ownerQQ || '';
   document.getElementById('cfgBotNames').value = (c.botNames || []).join(', ');
   document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 60;
@@ -1096,6 +1155,9 @@ async function saveSettings() {
     allow: {
       groups: splitIds(document.getElementById('cfgAllowGroups').value),
       private: splitIds(document.getElementById('cfgAllowPrivate').value)
+    },
+    deny: {
+      users: splitIds(document.getElementById('cfgDenyUsers').value)
     },
     onebot: {
       transport: document.getElementById('cfgTransport').value,

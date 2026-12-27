@@ -434,10 +434,35 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
           ntMsgId: String(record.msgId || ''),
         },
       });
+    } else if (type === 4 && el.pttElement) {
+      const ptt = el.pttElement;
+      const fname = String(ptt.fileName || ptt.md5HexStr || 'voice.amr').trim() || 'voice.amr';
+      segments.push({
+        type: 'record',
+        data: {
+          file: fname,
+          localPath: String(ptt.filePath || ''),
+          md5: String(ptt.md5HexStr || ''),
+          duration: Number(ptt.duration || 0) || 0,
+          fileSize: String(ptt.fileSize || '0'),
+          formatType: Number(ptt.formatType || 0) || 0,
+          text: String(ptt.text || ''),
+          fileUuid: String(ptt.fileUuid || ''),
+          elementId: String(el.elementId || ''),
+          ntMsgId: String(record.msgId || ''),
+        },
+      });
     } else if (type === 6 && el.faceElement) {
       segments.push({
         type: 'face',
         data: { id: String(el.faceElement.faceIndex ?? 0) },
+      });
+    } else if (type === 11 && el.marketFaceElement) {
+      const mfe = el.marketFaceElement;
+      const faceName = String(mfe.faceName || mfe.summary || '商城表情').trim();
+      segments.push({
+        type: 'text',
+        data: { text: faceName.startsWith('[') ? faceName : `[表情:${faceName}]` },
       });
     } else if (type === 16 || el.multiForwardMsgElement) {
       segments.push({
@@ -457,6 +482,7 @@ export function ntRecordToOneBotEvent(record, { selfUin = '', uinUidMap = new Ui
     if (s.type === 'at') return `[CQ:at,qq=${s.data.qq}]`;
     if (s.type === 'reply') return `[CQ:reply,id=${s.data.id}]`;
     if (s.type === 'image') return `[CQ:image,file=${s.data.file}]`;
+    if (s.type === 'record') return `[CQ:record,file=${s.data.file}]`;
     if (s.type === 'file') return `[CQ:file,name=${s.data.name || s.data.file}]`;
     if (s.type === 'face') return `[CQ:face,id=${s.data.id}]`;
     if (s.type === 'forward') return `[CQ:forward,id=${s.data.id}]`;

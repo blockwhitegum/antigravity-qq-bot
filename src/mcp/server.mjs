@@ -175,15 +175,15 @@ export function createQqHubMcpServer({
     },
   });
 
-  // 2. On-Demand Deeper Context Tool (history, members, forward, image, file, url)
+  // 2. On-Demand Deeper Context Tool (history, members, forward, image, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Fetch history, members, detail, forward, image, file, URL.',
+    description: 'Fetch history, members, detail, forward, image, audio, file, URL.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'file', 'url'] },
+        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'audio', 'file', 'url'] },
         limit: { type: 'integer' },
         before_seq: { type: 'integer' },
         msg_id: { type: 'string' },
@@ -273,6 +273,19 @@ export function createQqHubMcpServer({
           ],
           isError: false,
         };
+      }
+      if (action === 'audio') {
+        const msgId = String(args.msg_id ?? '').trim();
+        if (!msgId) return { ok: false, error: 'msg_id is required for action=audio' };
+        const viaGw = await tryGatewayRpc('/api/mcp/audio', {
+          chat_key: chatKey,
+          msg_id: msgId,
+          index: args.index ?? 0,
+        });
+        if (!viaGw.reached) {
+          return { ok: false, error: 'Gateway is not running; cannot read QQ audio.' };
+        }
+        return viaGw.data;
       }
       if (action === 'file') {
         const msgId = String(args.msg_id ?? '').trim();

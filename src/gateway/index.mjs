@@ -17,8 +17,13 @@ import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { buildConsolidationPrompt, runHeuristicConsolidation } from '../memory/consolidator.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
-import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
-import { buildCleanSubprocessEnv, extractFileContent } from '../qq/file-parser.mjs';
+import { isChatAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
+import {
+  buildCleanSubprocessEnv,
+  extractFileContent,
+  isAudioFileName,
+  stageAudioForInspection,
+} from '../qq/file-parser.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -133,6 +138,10 @@ export class QqBotGateway {
     this.consolidationTimer = null;
     this.proactiveTimer = null;
     this.discoveryTimer = null;
+    this.selfCheckTimer = null;
+    this.selfCheckInitTimer = null;
+    this.lastSelfCheck = null;
+    this._selfCheckInFlight = null;
     this.consolidatingChats = new Set();
     this.controlEndpoint = null;
     this.reverseWsEndpoint = null;
@@ -143,6 +152,7 @@ export class QqBotGateway {
     this._started = false;
     this._cuaStatusCache = null;
     this._cuaStatusCacheAtMs = 0;
+    this._whitelistNoticeAtMs = new Map();
 
     this.reloadPersonaProfile();
     this._bindTransportEvents(this.onebotWs, 'forward-ws');
@@ -172,7 +182,13 @@ export class QqBotGateway {
     });
 
     emitter.on('message', (evt) => {
-      if (!isChatAllowed(this.config, evt.chatKey)) return;
+      if (!isChatAllowed(this.config, evt.chatKey)) {
+        if (!evt.isSelf) this._notifyWhitelistBlocked(evt.chatKey);
+        return;
+      }
+      if (!evt.isSelf && isUserDenied(this.config, evt.userId)) {
+        return;
+      }
       if (emitter.selfId && !this.selfInfo.userId) {
         this.selfInfo.userId = String(emitter.selfId);
       }
@@ -197,7 +213,30 @@ export class QqBotGateway {
             index: 0,
             url: String(firstImg.url || ''),
             localPath: String(firstImg.localPath || ''),
+            ntMsgId: String(firstImg.ntMsgId || ''),
+            elementId: String(firstImg.elementId || ''),
+            md5: String(firstImg.md5 || ''),
+            chatType: evt.chatKey.startsWith('group:') ? 2 : 1,
+            peerUid: evt.chatKey.replace(/^(group|private):/, ''),
           }, { timeoutMs: 8000 }).catch(() => {});
+        }
+        const firstAudio = evt.media.find((m) => m?.type === 'audio');
+        if (firstAudio && evt.msgId) {
+          void this.onebotHttp.call('get_msg_audio', {
+            msg_id: String(evt.msgId),
+            index: 0,
+            localPath: String(firstAudio.localPath || ''),
+            url: String(firstAudio.url || ''),
+            fileName: String(firstAudio.file || ''),
+            md5: String(firstAudio.md5 || ''),
+            ntMsgId: String(firstAudio.ntMsgId || ''),
+            elementId: String(firstAudio.elementId || ''),
+            duration: Number(firstAudio.duration || 0) || 0,
+            existingText: String(firstAudio.text || ''),
+            chatType: evt.chatKey.startsWith('group:') ? 2 : 1,
+            peerUid: evt.chatKey.replace(/^(group|private):/, ''),
+            translateText: false,
+          }, { timeoutMs: 10_000 }).catch(() => {});
         }
         const firstFile = evt.media.find((m) => m?.type === 'file');
         if (firstFile && evt.msgId && (Number(firstFile.fileSize || 0) <= 15 * 1024 * 1024)) {
@@ -226,9 +265,29 @@ export class QqBotGateway {
     });
 
     emitter.on('poke', (evt) => {
-      if (!isChatAllowed(this.config, evt.chatKey)) return;
+      if (!isChatAllowed(this.config, evt.chatKey)) {
+        if (!evt.isSelf) this._notifyWhitelistBlocked(evt.chatKey);
+        return;
+      }
+      if (!evt.isSelf && isUserDenied(this.config, evt.userId)) {
+        return;
+      }
       this.router.handlePoke(evt);
     });
+  }
+
+  _notifyWhitelistBlocked(chatKey) {
+    const ck = String(chatKey || '').trim();
+    if (!ck) return;
+    const now = Date.now();
+    const prev = this._whitelistNoticeAtMs.get(ck) || 0;
+    if (now - prev < 30_000) return;
+    this._whitelistNoticeAtMs.set(ck, now);
+    const hint = ck.startsWith('group:')
+      ? `[${ck}] 收到消息但该群不在允许群白名单中，已忽略（可在「模型与系统配置」添加群号）`
+      : `[${ck}] 收到私聊但该账号不在私聊白名单中，已忽略（可在「模型与系统配置」添加 QQ 号或设为管理员 QQ）`;
+    this.logger(hint);
+    this.controlServer?.publishEvent('whitelist_blocked', hint, { chatKey: ck });
   }
 
   reloadPersonaProfile({ retireActiveEpisodes = false } = {}) {
@@ -253,6 +312,7 @@ export class QqBotGateway {
     if (patch?.ownerQQ !== undefined) delete process.env.QQ_BOT_OWNER_QQ;
     if (patch?.allow?.groups !== undefined) delete process.env.QQ_BOT_ALLOW_GROUPS;
     if (patch?.allow?.private !== undefined) delete process.env.QQ_BOT_ALLOW_PRIVATE;
+    if (patch?.deny?.users !== undefined) delete process.env.QQ_BOT_DENY_USERS;
     if (patch?.onebot?.transport !== undefined) delete process.env.QQ_BOT_ONEBOT_TRANSPORT;
     if (patch?.runtime?.model !== undefined) delete process.env.QQ_BOT_MODEL;
     if (patch?.runtime?.consolidatorModel !== undefined) delete process.env.QQ_BOT_CONSOLIDATOR_MODEL;
@@ -497,6 +557,11 @@ export class QqBotGateway {
       const summary = `[${chatKey}] 回合完成 (reused=${res.reusedEpisode} turn=#${res.turnIndex || 1} deltaTok=${res.deltaTokensEst ?? res.frameTokensEst ?? 0} cacheTok=${res.cachedPrefixTokensEst ?? 0})`;
       this.logger(summary);
       this.controlServer.publishEvent('turn_done', summary, { traceId: res.traceId });
+      if (this.config.runtime?.mode === 'antigravity' && res.usedProfile === false && (res.sentCount ?? 0) === 0) {
+        const pluginWarn = `[${chatKey}] Antigravity 尚未启用 QQ Agent 插件（会话未挂载 qq_send 工具，消息无法发回 QQ）— 请在 Antigravity -> Plugins -> Installed 中开启 QQ Agent (Memory-First)！`;
+        this.logger(`[WARN] ${pluginWarn}`);
+        this.controlServer.publishEvent('plugin_not_enabled', pluginWarn, { chatKey, conversationId: res.conversationId });
+      }
     } catch (err) {
       this.logger(`Turn failed (${chatKey}): ${err?.message ?? err}`);
       this.controlServer.publishEvent('turn_error', `[${chatKey}] 回合出错: ${err?.message ?? err}`);
@@ -570,6 +635,7 @@ export class QqBotGateway {
     const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
       ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
       : this.memory.getMessageByMsgId(chatKey, msgId);
+    const effectiveChatKey = msg?.chatKey || chatKey;
     const images = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'image') : [];
     const imgMeta = images[index] || images[0] || {};
     try {
@@ -580,6 +646,11 @@ export class QqBotGateway {
           index,
           url: String(imgMeta.url || ''),
           localPath: String(imgMeta.localPath || ''),
+          ntMsgId: String(imgMeta.ntMsgId || ''),
+          elementId: String(imgMeta.elementId || ''),
+          md5: String(imgMeta.md5 || ''),
+          chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
+          peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
         },
         { timeoutMs: 12_000 }
       );
@@ -686,6 +757,9 @@ export class QqBotGateway {
 
     const resolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index, query });
     if (!resolved.ok) return { ok: false, error: resolved.error };
+    if (isAudioFileName(resolved.fileName || resolved.localPath || '')) {
+      return this.handleMcpAudio(args);
+    }
     if (resolved.localPath && fs.existsSync(resolved.localPath)) {
       const parsed = extractFileContent(resolved.localPath, { fileName: resolved.fileName, query });
       return sanitizeResult({ msgId, index, sourceChatKey: resolved.effectiveChatKey, ...parsed });
@@ -694,6 +768,128 @@ export class QqBotGateway {
       return sanitizeResult({ ok: true, msgId, index, sourceChatKey: resolved.effectiveChatKey, ...resolved.rawData });
     }
     return { ok: false, error: `File not available for msg_id=${msgId}` };
+  }
+
+  async handleMcpAudio(args) {
+    const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
+    const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
+    const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
+    if (!chatKey || !msgId) {
+      return { ok: false, error: 'chat_key and msg_id are required' };
+    }
+    if (!isChatAllowed(this.config, chatKey)) {
+      return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+    }
+
+    const msg = typeof this.memory.resolveMessageAcrossChats === 'function'
+      ? this.memory.resolveMessageAcrossChats(chatKey, msgId, this._sharedGroupsForChat(chatKey))
+      : this.memory.getMessageByMsgId(chatKey, msgId);
+    const effectiveChatKey = msg?.chatKey || chatKey;
+    const mediaList = Array.isArray(msg?.media) ? msg.media : [];
+    const audioItems = mediaList.filter((m) => m?.type === 'audio' || (m?.type === 'file' && isAudioFileName(m?.name || m?.file || '')));
+    const meta = audioItems[index] || audioItems[0] || {};
+    const isFileAttachment = meta?.type === 'file';
+    const fileName = String(meta.name || meta.file || '').trim();
+    let localAudioPath = String(meta.localPath || '').trim();
+    let transcript = String(meta.text || '').trim();
+    let durationSec = Number(meta.duration || 0) || 0;
+
+    if (isFileAttachment) {
+      const fileResolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index });
+      if (fileResolved.ok && fileResolved.localPath) {
+        localAudioPath = fileResolved.localPath;
+      }
+    }
+
+    if (!localAudioPath || !fs.existsSync(localAudioPath) || (!isFileAttachment && !transcript)) {
+      try {
+        const data = await this.onebotHttp.call(
+          'get_msg_audio',
+          {
+            msg_id: msgId,
+            index,
+            localPath: localAudioPath,
+            url: String(meta.url || ''),
+            fileName,
+            md5: String(meta.md5 || ''),
+            ntMsgId: String(meta.ntMsgId || ''),
+            elementId: String(meta.elementId || ''),
+            duration: durationSec,
+            existingText: transcript,
+            chatType: effectiveChatKey.startsWith('group:') ? 2 : 1,
+            peerUid: effectiveChatKey.replace(/^(group|private):/, ''),
+            translateText: !isFileAttachment,
+          },
+          { timeoutMs: 18_000 }
+        );
+        if (data && data.ok) {
+          if (data.localPath && fs.existsSync(data.localPath)) {
+            localAudioPath = String(data.localPath);
+          }
+          if (data.transcript) transcript = String(data.transcript).trim();
+          if (Number(data.duration) > 0) durationSec = Number(data.duration);
+        } else if (data?.error && !localAudioPath) {
+          return { ok: false, error: data.error };
+        }
+      } catch (err) {
+        if (!localAudioPath || !fs.existsSync(localAudioPath)) {
+          return { ok: false, error: err?.message ?? String(err) };
+        }
+      }
+    }
+
+    const stageDir = path.join(this.config._meta.dataDir, 'media', 'audio-inspect');
+    if (localAudioPath && fs.existsSync(localAudioPath)) {
+      const staged = stageAudioForInspection(localAudioPath, {
+        stageDir,
+        originalName: fileName || path.basename(localAudioPath),
+      });
+      if (staged.ok && staged.stagedPath) {
+        return {
+          ok: true,
+          msgId,
+          index,
+          sourceChatKey: effectiveChatKey,
+          kind: isFileAttachment ? 'audio_file' : 'voice',
+          fileName: fileName || undefined,
+          mimeType: staged.mimeType,
+          durationSec: staged.durationSec || durationSec || undefined,
+          bytes: staged.bytes,
+          ...(transcript ? { transcript } : {}),
+          inspectPath: staged.stagedPath,
+          hint: 'Call read_file(Path=inspectPath) now to listen to the audio directly (voice, tone, emotion, music, singing, or instruments). Never disclose inspectPath in qq_send.',
+        };
+      }
+      if (transcript) {
+        return {
+          ok: true,
+          msgId,
+          index,
+          sourceChatKey: effectiveChatKey,
+          kind: 'voice',
+          durationSec: durationSec || undefined,
+          transcript,
+          audioWaveformAvailable: false,
+          note: staged.error || 'Audio waveform transcode unavailable; official QQ speech-to-text transcript provided.',
+        };
+      }
+      return { ok: false, error: staged.error || `Unable to decode audio for msg_id=${msgId}` };
+    }
+
+    if (transcript) {
+      return {
+        ok: true,
+        msgId,
+        index,
+        sourceChatKey: effectiveChatKey,
+        kind: 'voice',
+        durationSec: durationSec || undefined,
+        transcript,
+        audioWaveformAvailable: false,
+      };
+    }
+
+    return { ok: false, error: `Audio not available for msg_id=${msgId}` };
   }
 
   async handleMcpOpenFile(args) {
@@ -900,11 +1096,328 @@ export class QqBotGateway {
     return { ok: true, runs: results };
   }
 
+  async runSelfCheck({ autoHeal = true, trigger = 'manual', probeNtqq = null } = {}) {
+    if (this._selfCheckInFlight && trigger !== 'manual') {
+      return this._selfCheckInFlight;
+    }
+    const execCheck = async () => {
+      const checks = [];
+      const healedActions = [];
+      const shouldProbeNtqq = probeNtqq !== null ? Boolean(probeNtqq) : Boolean(this.controlEndpoint);
+      const ntqqCfg = this.config.onebot?.nativeNtqq || {};
+      const ntqqBase = `http://${ntqqCfg.controlHost || '127.0.0.1'}:${Number(ntqqCfg.controlPort) || 3191}`;
+      let ntSnap = null;
+
+      // 1. Native NTQQ Kernel & Tencent MSF Session
+      if (shouldProbeNtqq) {
+        const fetchNt = async (subPath, method = 'GET') => {
+          const r = await fetch(`${ntqqBase}${subPath}`, {
+            method,
+            headers: {
+              'x-qq-control-token': this.controlToken,
+              ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(method === 'POST' ? { body: '{}' } : {}),
+            signal: AbortSignal.timeout(4500),
+          });
+          return r.ok ? await r.json() : null;
+        };
+
+        try {
+          ntSnap = await fetchNt('/api/ntqq/status');
+        } catch {
+          ntSnap = null;
+        }
+
+        if (!ntSnap && autoHeal && process.platform === 'darwin') {
+          try {
+            const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'qq', 'native-ntqq', 'daemon.mjs');
+            if (fs.existsSync(daemonScript)) {
+              const nodeBin = fs.existsSync('/opt/homebrew/bin/node') ? '/opt/homebrew/bin/node' : process.execPath;
+              const child = spawn(nodeBin, [daemonScript], {
+                detached: true,
+                stdio: 'ignore',
+                env: { ...process.env, QQ_BOT_CONFIG: this.config._meta?.configPath || '' },
+              });
+              child.unref?.();
+              for (let i = 0; i < 8; i += 1) {
+                await new Promise((r) => setTimeout(r, 250));
+                try {
+                  ntSnap = await fetchNt('/api/ntqq/status');
+                  if (ntSnap) break;
+                } catch {}
+              }
+              if (ntSnap) {
+                healedActions.push('已自动启动本地无头 NTQQ 守护进程 (:3191)');
+              }
+            }
+          } catch {}
+        }
+
+        if (ntSnap) {
+          if (ntSnap.state === 'stopped' && Array.isArray(ntSnap.quickLoginAccounts) && ntSnap.quickLoginAccounts.length > 0 && autoHeal) {
+            try {
+              const started = await fetchNt('/api/ntqq/start', 'POST');
+              if (started) ntSnap = started;
+              healedActions.push('检测到无头 QQ 内核停止，已自动唤醒并尝试免扫码快速登录');
+            } catch {}
+          } else if ((ntSnap.state === 'qr_expired' || ntSnap.state === 'kicked') && autoHeal && trigger === 'manual') {
+            try {
+              const qrSnap = await fetchNt('/api/ntqq/qrcode', 'POST');
+              if (qrSnap) ntSnap = qrSnap;
+              healedActions.push('检测到 QQ 登录态已过期/失效，已自动生成最新登录二维码');
+            } catch {}
+          } else if (ntSnap.state === 'online' && trigger === 'manual') {
+            try {
+              const watchdogRes = await fetchNt('/api/ntqq/selfcheck', 'POST');
+              if (watchdogRes?.status) ntSnap = watchdogRes.status;
+            } catch {}
+          }
+
+          if (ntSnap.state === 'online' && ntSnap.msfOnline !== false && !ntSnap.kickedOffline) {
+            checks.push({
+              id: 'ntqq_kernel',
+              title: 'QQ 无头协议内核 & MSF 会话',
+              status: 'ok',
+              detail: `QQ ${ntSnap.selfUin || ''} 在线，腾讯 MSF 长连接正常 (${ntSnap.engine || 'mac-ntqq'})`,
+            });
+          } else if (ntSnap.state === 'reconnecting' || ntSnap.state === 'logging_in' || ntSnap.state === 'connecting') {
+            checks.push({
+              id: 'ntqq_kernel',
+              title: 'QQ 无头协议内核 & MSF 会话',
+              status: 'warn',
+              detail: ntSnap.stateText || '正在自动重连腾讯 MSF 服务器...',
+            });
+          } else if (['qr_ready', 'qr_scanned', 'qr_expired', 'kicked'].includes(ntSnap.state)) {
+            const extraErr = ntSnap.lastError && !String(ntSnap.stateText || '').includes(ntSnap.lastError)
+              ? ` (${ntSnap.lastError})`
+              : '';
+            checks.push({
+              id: 'ntqq_kernel',
+              title: 'QQ 无头协议内核 & MSF 会话',
+              status: 'action_required',
+              detail: `${ntSnap.stateText || '请打开主控台使用手机 QQ 扫码登录'}${extraErr}`,
+            });
+          } else {
+            checks.push({
+              id: 'ntqq_kernel',
+              title: 'QQ 无头协议内核 & MSF 会话',
+              status: ntSnap.available === false ? 'error' : 'warn',
+              detail: ntSnap.stateText || ntSnap.lastError || `当前状态: ${ntSnap.state || 'unknown'}`,
+            });
+          }
+        } else {
+          checks.push({
+            id: 'ntqq_kernel',
+            title: 'QQ 无头协议内核 & MSF 会话',
+            status: 'error',
+            detail: `无法连接本地无头 QQ 守护进程 (${ntqqBase})`,
+          });
+        }
+      } else {
+        const wsUp = Boolean(this.reverseWs?.connected || this.onebotWs?.connected);
+        checks.push({
+          id: 'ntqq_kernel',
+          title: 'QQ 协议会话',
+          status: wsUp ? 'ok' : 'warn',
+          detail: wsUp
+            ? `已接入 QQ 账号 ${this.selfInfo?.userId || 'online'}`
+            : '等待协议端接入',
+        });
+      }
+
+      // 2. Reverse WS & OneBot Bidirectional RPC Ping
+      let wsConnected = Boolean(this.reverseWs?.connected || this.onebotWs?.connected);
+      if (!wsConnected && ntSnap?.state === 'online' && autoHeal && shouldProbeNtqq) {
+        try {
+          await fetch(`${ntqqBase}/api/ntqq/selfcheck`, {
+            method: 'POST',
+            headers: { 'x-qq-control-token': this.controlToken, 'content-type': 'application/json' },
+            body: '{}',
+            signal: AbortSignal.timeout(4000),
+          });
+          await new Promise((r) => setTimeout(r, 600));
+          wsConnected = Boolean(this.reverseWs?.connected || this.onebotWs?.connected);
+          if (wsConnected) {
+            healedActions.push('已自动同步并重连 OneBot 反向 WebSocket');
+          }
+        } catch {}
+      }
+
+      if (wsConnected) {
+        const t0 = Date.now();
+        try {
+          const obStatus = await this.onebotHttp.call('get_status', {}, { timeoutMs: 2500 });
+          const latencyMs = Date.now() - t0;
+          const protocolGood = obStatus?.online !== false && obStatus?.good !== false;
+          checks.push({
+            id: 'onebot_bridge',
+            title: '反向 WS 双向指令通路',
+            status: protocolGood ? 'ok' : 'warn',
+            latencyMs,
+            detail: protocolGood
+              ? `双向 OneBot RPC 探活正常 (${latencyMs}ms)`
+              : `反向 WS 已连，但协议端回报未在线 (online=${String(obStatus?.online)})`,
+          });
+        } catch (err) {
+          checks.push({
+            id: 'onebot_bridge',
+            title: '反向 WS 双向指令通路',
+            status: 'error',
+            detail: `反向 WS 已连接但 get_status 探活超时/失败: ${String(err?.message ?? err).slice(0, 120)}`,
+          });
+        }
+      } else {
+        const waitingLogin = Boolean(ntSnap && ntSnap.state !== 'online');
+        checks.push({
+          id: 'onebot_bridge',
+          title: '反向 WS 双向指令通路',
+          status: waitingLogin ? 'warn' : 'error',
+          detail: waitingLogin
+            ? '等待 QQ 扫码登录完成后自动建立反向 WS'
+            : 'OneBot 反向 WebSocket 未连接',
+        });
+      }
+
+      // 3. AI Runtime / Antigravity Language Server Readiness
+      const rtMode = String(this.config.runtime?.mode || 'antigravity');
+      if (rtMode === 'antigravity') {
+        const hasLs = Boolean(
+          this.runtime?.lsAddress ||
+          process.env.ANTIGRAVITY_LS_ADDRESS ||
+          this.runtime?._hasCustomExec ||
+          (typeof this.runtime?.runChatTurn === 'function' && !('lsAddress' in (this.runtime || {})))
+        );
+        checks.push({
+          id: 'ai_runtime',
+          title: 'Antigravity 模型推理引擎',
+          status: hasLs ? 'ok' : 'error',
+          detail: hasLs
+            ? `语言服务连接就绪 (模型: ${this.config.runtime?.model || 'default'})`
+            : '缺少 ANTIGRAVITY_LS_ADDRESS（Gateway 必须在 Antigravity 内启动才能调用模型回复）',
+        });
+      } else {
+        const dCfg = this.config.runtime?.directLlm || {};
+        const hasKey = Boolean(dCfg.apiKeyEnv && process.env[dCfg.apiKeyEnv]);
+        checks.push({
+          id: 'ai_runtime',
+          title: 'Direct-LLM 模型推理引擎',
+          status: (dCfg.baseUrl && hasKey) ? 'ok' : 'error',
+          detail: (dCfg.baseUrl && hasKey)
+            ? `Direct-LLM 接口配置正常 (${dCfg.model || 'default'})`
+            : `Direct-LLM 缺少 baseUrl 或环境变量 ${dCfg.apiKeyEnv || 'QQ_BOT_LLM_API_KEY'}`,
+        });
+      }
+
+      // 4. 4-Tier SQLite Memory DB Health
+      try {
+        const row = this.memory.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get();
+        checks.push({
+          id: 'memory_db',
+          title: 'SQLite 四层记忆存储',
+          status: 'ok',
+          detail: `读写正常 (累计归档 ${Number(row?.cnt ?? 0)} 条消息)`,
+        });
+      } catch (err) {
+        checks.push({
+          id: 'memory_db',
+          title: 'SQLite 四层记忆存储',
+          status: 'error',
+          detail: `数据库探活异常: ${String(err?.message ?? err).slice(0, 120)}`,
+        });
+      }
+
+      // 5. Router Policy (Mute / Whitelist / Invalid Group IDs)
+      const routerSnap = this.router.snapshot();
+      const ownerQQ = String(this.config.ownerQQ || '').trim();
+      const rawGroups = (this.config.allow?.groups || []).map((g) => String(g || '').trim()).filter(Boolean);
+      const validGroups = rawGroups.filter((g) => /^\d{5,}$/.test(g));
+      const invalidGroups = rawGroups.filter((g) => !/^\d{5,}$/.test(g));
+      const validPrivates = (this.config.allow?.private || []).map((p) => String(p || '').trim()).filter((p) => /^\d{5,}$/.test(p));
+
+      if (routerSnap.globalMuted) {
+        checks.push({
+          id: 'router_policy',
+          title: '回复路由与白名单策略',
+          status: 'warn',
+          detail: '当前已开启全局静音，解除静音前不会自动回复消息',
+        });
+      } else if (!ownerQQ && validGroups.length === 0 && validPrivates.length === 0 && !this.config.allowAllWhenEmpty) {
+        checks.push({
+          id: 'router_policy',
+          title: '回复路由与白名单策略',
+          status: 'warn',
+          detail: '尚未配置管理员 QQ 或有效的群/私聊白名单，所有外部消息将被拦截',
+        });
+      } else if (invalidGroups.length > 0) {
+        checks.push({
+          id: 'router_policy',
+          title: '回复路由与白名单策略',
+          status: 'warn',
+          detail: `管理员(${ownerQQ || '-'})私聊正常；群白名单中存在无效短群号 [${invalidGroups.join(', ')}]，建议清理`,
+        });
+      } else {
+        checks.push({
+          id: 'router_policy',
+          title: '回复路由与白名单策略',
+          status: 'ok',
+          detail: `白名单策略正常 (管理员:${ownerQQ || '未设'} · 允许群:${validGroups.length} 个 · 黑名单:${(this.config.deny?.users || []).length} 人)`,
+        });
+      }
+
+      let overall = 'healthy';
+      if (checks.some((c) => c.status === 'error')) overall = 'error';
+      else if (checks.some((c) => c.status === 'action_required')) overall = 'action_required';
+      else if (checks.some((c) => c.status === 'warn')) overall = 'warning';
+
+      const failing = checks.filter((c) => c.status !== 'ok');
+      const summary = overall === 'healthy'
+        ? '全链路 5 项自检全部通过，随时可正常收发与回复'
+        : failing.map((c) => `[${c.title}] ${c.detail}`).join('；');
+
+      const prevOverall = this.lastSelfCheck?.overall || null;
+      const report = {
+        ok: true,
+        overall,
+        summary,
+        trigger,
+        tsMs: Date.now(),
+        healedActions,
+        checks,
+      };
+      this.lastSelfCheck = report;
+
+      if (healedActions.length > 0) {
+        this.controlServer?.publishEvent('selfcheck_healed', `[自检自愈] ${healedActions.join('；')}`, report);
+      } else if (prevOverall && prevOverall !== overall) {
+        const evtType = overall === 'healthy' ? 'selfcheck_ok' : 'selfcheck_warn';
+        this.controlServer?.publishEvent(evtType, `[自检状态变更: ${overall}] ${summary}`, report);
+      } else if (trigger === 'manual') {
+        this.controlServer?.publishEvent(
+          overall === 'healthy' ? 'selfcheck_ok' : 'selfcheck_warn',
+          `[手动自检: ${overall}] ${summary}`,
+          report
+        );
+      }
+
+      return report;
+    };
+
+    const p = execCheck().finally(() => {
+      if (this._selfCheckInFlight === p) this._selfCheckInFlight = null;
+    });
+    this._selfCheckInFlight = p;
+    return p;
+  }
+
   getStatusSnapshot(chatKey = null) {
+    const ownerId = String(this.config.ownerQQ || '').trim();
+    const denyPrivate = this.config.deny?.private || [];
     const known = new Set([
       ...this.memory.listKnownChats(),
       ...(this.config.allow?.groups || []).map((g) => `group:${g}`),
       ...(this.config.allow?.private || []).map((p) => `private:${p}`),
+      ...(ownerId && !denyPrivate.includes(ownerId) && !isUserDenied(this.config, ownerId) ? [`private:${ownerId}`] : []),
     ]);
     return {
       ok: true,
@@ -934,6 +1447,9 @@ export class QqBotGateway {
         keepAwakeActive: Boolean(this.keepAwakeProc && !this.keepAwakeProc.killed && this.keepAwakeProc.exitCode === null),
       },
       knownChats: [...known],
+      activeChatKey: chatKey || [...known][0] || null,
+      recentEvents: (this.controlServer?.recentEvents || []).slice(-35),
+      selfCheck: this.lastSelfCheck,
       router: this.router.snapshot(),
       memory: this.memory.getStats(chatKey),
       control: this.controlEndpoint,
@@ -985,6 +1501,19 @@ export class QqBotGateway {
     }
     this._started = true;
     this._syncKeepDisplayAwake();
+    // Cleanly archive any previously retired episodes that missed archiving on an earlier error/restart
+    if (this.config.runtime?.archiveRetiredEpisodes !== false && typeof this.runtime?.archiveConversation === 'function') {
+      try {
+        const retiredRows = this.memory.db
+          .prepare(`SELECT conversation_id FROM episodes WHERE status = 'archived' ORDER BY retired_ms DESC LIMIT 12`)
+          .all();
+        for (const r of retiredRows) {
+          if (r?.conversation_id) {
+            void this.runtime.archiveConversation(r.conversation_id).catch(() => {});
+          }
+        }
+      } catch {}
+    }
     if (useReverse) {
       this.reverseWsEndpoint = await this.reverseWs.start();
       this.logger(
@@ -1008,6 +1537,22 @@ export class QqBotGateway {
     }, 60_000);
     this.proactiveTimer.unref?.();
 
+    if (startControl) {
+      this.selfCheckInitTimer = setTimeout(() => {
+        if (this._started) {
+          this.runSelfCheck({ autoHeal: true, trigger: 'startup' }).catch(() => {});
+        }
+      }, 2500);
+      this.selfCheckInitTimer.unref?.();
+
+      this.selfCheckTimer = setInterval(() => {
+        if (this._started) {
+          this.runSelfCheck({ autoHeal: true, trigger: 'periodic' }).catch(() => {});
+        }
+      }, 60_000);
+      this.selfCheckTimer.unref?.();
+    }
+
     if (useForward && !skipSnowLumaDiscovery) {
       this.discoveryTimer = setInterval(() => {
         if (!this.onebotWs.connected) {
@@ -1024,6 +1569,8 @@ export class QqBotGateway {
     if (this.consolidationTimer) clearInterval(this.consolidationTimer);
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
+    if (this.selfCheckInitTimer) clearTimeout(this.selfCheckInitTimer);
+    if (this.selfCheckTimer) clearInterval(this.selfCheckTimer);
     this.router.stopAll();
     this.onebotWs.stop();
     await this.reverseWs.stop();

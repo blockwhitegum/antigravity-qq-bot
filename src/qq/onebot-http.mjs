@@ -6,14 +6,26 @@ export function parseChatKey(chatKey) {
   return { kind: m[1], id: m[2], key: `${m[1]}:${m[2]}` };
 }
 
+export function isUserDenied(config, userId) {
+  const uid = String(userId ?? '').trim();
+  if (!uid) return false;
+  const deniedUsers = config?.deny?.users || [];
+  return Array.isArray(deniedUsers) && deniedUsers.includes(uid);
+}
+
 export function isChatAllowed(config, chatKey) {
   const parsed = parseChatKey(chatKey);
   if (!parsed) return false;
-  const denyList = parsed.kind === 'group' ? config.deny.groups : config.deny.private;
-  const allowList = parsed.kind === 'group' ? config.allow.groups : config.allow.private;
+  const denyList = parsed.kind === 'group' ? (config?.deny?.groups || []) : (config?.deny?.private || []);
+  const allowList = parsed.kind === 'group' ? (config?.allow?.groups || []) : (config?.allow?.private || []);
   if (denyList.includes(parsed.id)) return false;
+  if (parsed.kind === 'private' && isUserDenied(config, parsed.id)) return false;
+  if (parsed.kind === 'private') {
+    const ownerQQ = String(config?.ownerQQ ?? '').trim();
+    if (ownerQQ && parsed.id === ownerQQ) return true;
+  }
   if (allowList.length > 0) return allowList.includes(parsed.id);
-  return config.allowAllWhenEmpty === true;
+  return config?.allowAllWhenEmpty === true;
 }
 
 export class SafeOneBotHttpClient {

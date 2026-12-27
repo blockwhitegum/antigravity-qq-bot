@@ -16,6 +16,8 @@ final class BackendClient: ObservableObject {
     @Published var ntqqDaemonOnline: Bool = false
 
     @Published var gatewayStatus: GatewayStatus?
+    @Published var selfCheckReport: SelfCheckReport?
+    @Published var isRunningSelfCheck: Bool = false
     @Published var ntqqStatus: NtqqStatus = .empty
     @Published var diagnosticsJson: String = "等待连接 Gateway (127.0.0.1:3190)..."
     @Published var liveEvents: [LiveEventItem] = []
@@ -32,6 +34,7 @@ final class BackendClient: ObservableObject {
 
     @Published var allowGroups: [String] = []
     @Published var allowPrivate: [String] = []
+    @Published var denyUsers: [String] = []
     @Published var ownerQQ: String = ""
     @Published var botNamesText: String = ""
     @Published var chatModel: String = "gemini-helium-low"
@@ -93,6 +96,10 @@ final class BackendClient: ObservableObject {
         if let owner = json["ownerQQ"] as? String, !owner.isEmpty {
             ownerQQ = owner
         }
+        if let deny = json["deny"] as? [String: Any],
+           let users = deny["users"] as? [String] {
+            denyUsers = users
+        }
         if let allow = json["allow"] as? [String: Any] {
             if let priv = allow["private"] as? [String] {
                 allowPrivate = priv
@@ -103,6 +110,9 @@ final class BackendClient: ObservableObject {
                     chatKey = "group:\(first)"
                 }
             }
+        }
+        if allowGroups.isEmpty && !ownerQQ.isEmpty {
+            chatKey = "private:\(ownerQQ)"
         }
     }
 
@@ -399,6 +409,25 @@ final class BackendClient: ObservableObject {
             gatewayOnline = true
             let st = try JSONDecoder().decode(GatewayStatus.self, from: data)
             gatewayStatus = st
+            if let sc = st.selfCheck {
+                selfCheckReport = sc
+            }
+            if chatKey == "group:123456789" {
+                let candidate = (st.activeChatKey?.isEmpty == false ? st.activeChatKey : nil)
+                    ?? st.knownChats?.first(where: { !$0.isEmpty && $0 != "group:123456789" })
+                if let candidate, candidate != "group:123456789" {
+                    chatKey = candidate
+                }
+            }
+            if liveEvents.isEmpty, let recent = st.recentEvents, !recent.isEmpty {
+                liveEvents = recent.reversed().map { ev in
+                    LiveEventItem(
+                        type: ev.type ?? "event",
+                        summary: ev.summary ?? "",
+                        tsMs: ev.tsMs ?? (Date().timeIntervalSince1970 * 1000)
+                    )
+                }
+            }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let pretty = try? JSONSerialization.data(withJSONObject: [
                    "onebot": obj["onebot"] ?? NSNull(),
@@ -641,12 +670,41 @@ final class BackendClient: ObservableObject {
         }
     }
 
+    func runSelfCheckNow(autoHeal: Bool = true) async {
+        isRunningSelfCheck = true
+        defer { isRunningSelfCheck = false }
+        do {
+            let report = try await fetchDecoded(
+                SelfCheckReport.self,
+                base: gatewayBase,
+                path: "/api/selfcheck",
+                method: "POST",
+                bodyObj: ["autoHeal": autoHeal],
+                timeout: 18
+            )
+            selfCheckReport = report
+            await refreshAll()
+            await loadNtqqStatus()
+            if report.overall == "healthy" {
+                showToast("全链路 5 项自检全部通过")
+            } else {
+                showToast("自检结果: \(report.summary ?? report.overall ?? "异常")")
+            }
+        } catch {
+            showToast("自检失败: \(error.localizedDescription)")
+        }
+    }
+
     func reloadAndSelfCheck() async {
         await refreshAll()
         await loadConfig()
         await loadNtqqStatus()
         await loadCuaStatus(force: true)
-        showToast("已完成配置重载与权限自检")
+        if gatewayOnline {
+            await runSelfCheckNow(autoHeal: true)
+        } else {
+            showToast("已完成配置重载与权限自检")
+        }
     }
 
     func triggerConsolidate() async {
@@ -694,6 +752,7 @@ final class BackendClient: ObservableObject {
             guard let c = resp.config else { return }
             allowGroups = c.allow?.groups ?? []
             allowPrivate = c.allow?.privateList ?? []
+            denyUsers = c.deny?.users ?? []
             ownerQQ = c.ownerQQ ?? ""
             botNamesText = (c.botNames ?? []).joined(separator: ", ")
             chatModel = c.runtime?.model ?? "gemini-helium-low"
@@ -733,6 +792,9 @@ final class BackendClient: ObservableObject {
             "allow": [
                 "groups": allowGroups,
                 "private": allowPrivate,
+            ],
+            "deny": [
+                "users": denyUsers,
             ],
             "onebot": [
                 "transport": transportMode,

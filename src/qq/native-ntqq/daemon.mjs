@@ -74,8 +74,17 @@ export class NativeNtqqDaemon {
     this.qrWaiters = [];
     this.ipcWaiters = new Map();
     this.boundPort = null;
+    this.lastAutoRecoverAtMs = 0;
+    this.recoveringMsf = false;
+    this.watchdogTimer = null;
+    this.manualStop = false;
+    this.pendingPingSentAtMs = 0;
+    this.lastPongAtMs = 0;
+    this.lastWatchdogAtMs = 0;
+    this.wsDisconnectedSinceMs = 0;
 
     this.snapshot = {
+      engine: 'mac-ntqq',
       available: this.qqInfo.available,
       qqVersion: this.qqInfo.version || '',
       appid: this.qqInfo.appid || '',
@@ -88,6 +97,12 @@ export class NativeNtqqDaemon {
       selfUid: '',
       selfNick: '',
       avatarUrl: '',
+      msfOnline: false,
+      kickedOffline: false,
+      lastSelfCheckAtMs: 0,
+      lastSelfCheckOk: true,
+      lastWatchdogAtMs: 0,
+      lastPongAtMs: 0,
       reverseWsUrl: this._buildReverseWsUrl(),
       reverseWsConnected: false,
       qr: null,
@@ -215,6 +230,9 @@ export class NativeNtqqDaemon {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     this.worker = child;
+    this.manualStop = false;
+    this.pendingPingSentAtMs = 0;
+    this.lastPongAtMs = Date.now();
     this.snapshot.running = true;
     this.snapshot.pid = child.pid;
     this._broadcast('status', this.getStatus());
@@ -234,6 +252,52 @@ export class NativeNtqqDaemon {
         this._pushLog(msg.level || 'info', msg.message, msg.tsMs);
         return;
       }
+      if (msg.type === 'msf_reconnect_needed') {
+        const now = Date.now();
+        if (this.recoveringMsf || now - this.lastAutoRecoverAtMs < 30_000) {
+          return;
+        }
+        this.recoveringMsf = true;
+        this.lastAutoRecoverAtMs = now;
+        this._pushLog('warn', `Auto-restarting NTQQ worker to recover offline MSF session (uin=${msg.uin || this.snapshot.selfUin || 'saved'})...`);
+        void (async () => {
+          try {
+            await this.stopWorker();
+            if (this._hasSavedAccount()) {
+              this.ensureWorkerStarted({ autoRequestQr: false });
+            } else {
+              await this.requestQrCode({ waitMs: 6000 });
+            }
+          } catch (err) {
+            this._pushLog('warn', `MSF auto-recovery failed: ${err?.message || err}`);
+          } finally {
+            this.recoveringMsf = false;
+          }
+        })();
+        return;
+      }
+      if (msg.type === 'pong') {
+        this.pendingPingSentAtMs = 0;
+        this.lastPongAtMs = Date.now();
+        this.snapshot.lastPongAtMs = this.lastPongAtMs;
+        if (typeof msg.msfOnline === 'boolean') this.snapshot.msfOnline = msg.msfOnline;
+        const w = msg.reqId ? this.ipcWaiters.get(msg.reqId) : null;
+        if (w) {
+          this.ipcWaiters.delete(msg.reqId);
+          clearTimeout(w.timer);
+          w.resolve(msg);
+        }
+        return;
+      }
+      if (msg.type === 'probe_result') {
+        const w = msg.reqId ? this.ipcWaiters.get(msg.reqId) : null;
+        if (w) {
+          this.ipcWaiters.delete(msg.reqId);
+          clearTimeout(w.timer);
+          w.resolve(msg);
+        }
+        return;
+      }
       if (msg.type === 'group_history_result') {
         const w = this.ipcWaiters.get(msg.reqId);
         if (w) {
@@ -251,8 +315,17 @@ export class NativeNtqqDaemon {
         this.snapshot.selfUid = msg.selfUid ?? this.snapshot.selfUid;
         this.snapshot.selfNick = msg.selfNick ?? this.snapshot.selfNick;
         this.snapshot.avatarUrl = msg.avatarUrl ?? this.snapshot.avatarUrl;
+        if (typeof msg.msfOnline === 'boolean') this.snapshot.msfOnline = msg.msfOnline;
+        if (typeof msg.kickedOffline === 'boolean') this.snapshot.kickedOffline = msg.kickedOffline;
+        if (msg.lastSelfCheckAtMs) this.snapshot.lastSelfCheckAtMs = msg.lastSelfCheckAtMs;
+        if (typeof msg.lastSelfCheckOk === 'boolean') this.snapshot.lastSelfCheckOk = msg.lastSelfCheckOk;
         this.snapshot.reverseWsUrl = msg.reverseWsUrl ?? this.snapshot.reverseWsUrl;
         this.snapshot.reverseWsConnected = Boolean(msg.reverseWsConnected);
+        if (this.snapshot.reverseWsConnected) {
+          this.wsDisconnectedSinceMs = 0;
+        } else if (this.snapshot.state === 'online' && !this.wsDisconnectedSinceMs) {
+          this.wsDisconnectedSinceMs = Date.now();
+        }
         this.snapshot.rssMb = msg.rssMb ?? this.snapshot.rssMb;
         this.snapshot.qr = msg.qr === undefined ? this.snapshot.qr : msg.qr;
         if (Array.isArray(msg.quickLoginAccounts)) {
@@ -337,6 +410,93 @@ export class NativeNtqqDaemon {
       });
     }
     return this.getStatus();
+  }
+
+  async runWatchdogTick({ manual = false } = {}) {
+    const now = Date.now();
+    this.lastWatchdogAtMs = now;
+    this.snapshot.lastWatchdogAtMs = now;
+    const actions = [];
+
+    try {
+      const cfgPath = this.config._meta?.configPath;
+      if (cfgPath && fs.existsSync(cfgPath)) {
+        this.config = loadConfig(cfgPath);
+      }
+    } catch {}
+
+    const expectedWsUrl = this._buildReverseWsUrl();
+    const expectedWsToken = String(this.config.onebot?.reverseWs?.accessToken || '');
+    const workerRunning = Boolean(this.worker && this.worker.exitCode === null);
+
+    if (!workerRunning && !this.manualStop && this.qqInfo?.available && this._hasSavedAccount() && this.snapshot.state === 'stopped') {
+      actions.push('auto_started_stopped_worker');
+      this._pushLog('info', '[SelfCheck] Detected stopped worker with saved login; auto-starting NTQQ worker.');
+      this.ensureWorkerStarted({ autoRequestQr: false });
+      return { ok: true, actions, status: this.getStatus() };
+    }
+
+    if (workerRunning && this.worker.connected) {
+      if (!manual && this.pendingPingSentAtMs > 0 && now - this.pendingPingSentAtMs > 25_000 && !this.recoveringMsf) {
+        actions.push('restarted_hung_worker_ipc');
+        this._pushLog('warn', '[SelfCheck] NTQQ worker IPC unresponsive for >25s; restarting worker...');
+        this.pendingPingSentAtMs = 0;
+        await this.stopWorker();
+        this.ensureWorkerStarted({ autoRequestQr: !this._hasSavedAccount() });
+        return { ok: true, actions, status: this.getStatus() };
+      }
+
+      const wsUrlChanged = Boolean(this.snapshot.reverseWsUrl && this.snapshot.reverseWsUrl !== expectedWsUrl);
+      const wsStuckOffline = this.snapshot.state === 'online'
+        && !this.snapshot.reverseWsConnected
+        && (manual || (this.wsDisconnectedSinceMs > 0 && now - this.wsDisconnectedSinceMs >= 12_000));
+      if (wsUrlChanged || wsStuckOffline) {
+        actions.push(wsUrlChanged ? 'synced_reverse_ws_endpoint' : 'triggered_reverse_ws_reconnect');
+        try {
+          this.worker.send({
+            cmd: 'update_ws',
+            reverseWsUrl: expectedWsUrl,
+            reverseWsToken: expectedWsToken,
+          });
+        } catch {}
+      }
+
+      const pingId = `ping_${crypto.randomBytes(4).toString('hex')}`;
+      if (!this.pendingPingSentAtMs) this.pendingPingSentAtMs = now;
+      const pingWaiter = manual
+        ? new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              this.ipcWaiters.delete(pingId);
+              resolve(null);
+            }, 3500);
+            timer.unref?.();
+            this.ipcWaiters.set(pingId, { resolve, timer });
+          })
+        : null;
+      try { this.worker.send({ cmd: 'ping', reqId: pingId }); } catch {}
+      if (pingWaiter) {
+        const pong = await pingWaiter;
+        if (!pong) {
+          actions.push('worker_ipc_ping_timeout');
+        }
+      }
+
+      if (manual && this.snapshot.state === 'online') {
+        const probeId = `probe_${crypto.randomBytes(4).toString('hex')}`;
+        const probeWaiter = new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            this.ipcWaiters.delete(probeId);
+            resolve(null);
+          }, 4000);
+          timer.unref?.();
+          this.ipcWaiters.set(probeId, { resolve, timer });
+        });
+        try { this.worker.send({ cmd: 'probe_session', reqId: probeId }); } catch {}
+        await probeWaiter;
+      }
+    }
+
+    return { ok: true, actions, status: this.getStatus() };
   }
 
   _isAuthorized(req, url) {
@@ -455,8 +615,14 @@ export class NativeNtqqDaemon {
           return sendJson(req, res, snap.ok ? 200 : 400, snap);
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/selfcheck') {
+          const report = await this.runWatchdogTick({ manual: true });
+          return sendJson(req, res, 200, report);
+        }
+
         if (req.method === 'POST' && (url.pathname === '/api/ntqq/stop' || url.pathname === '/api/ntqq/logout')) {
           const isLogout = url.pathname.endsWith('/logout');
+          this.manualStop = true;
           await this.stopWorker();
           if (isLogout) {
             this.snapshot.selfUin = '';
@@ -469,6 +635,14 @@ export class NativeNtqqDaemon {
             this._broadcast('status', this.getStatus());
           }
           return sendJson(req, res, 200, this.getStatus());
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/ntqq/shutdown') {
+          sendJson(req, res, 200, { ok: true, shuttingDown: true });
+          setTimeout(() => {
+            this.stop().finally(() => process.exit(0));
+          }, 120).unref?.();
+          return;
         }
 
         return sendJson(req, res, 404, { ok: false, error: 'Not found' });
@@ -490,10 +664,19 @@ export class NativeNtqqDaemon {
     if (this.qqInfo.available && this._hasSavedAccount() && !this.worker) {
       this.ensureWorkerStarted({ autoRequestQr: false });
     }
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = setInterval(() => {
+      void this.runWatchdogTick({ manual: false }).catch(() => {});
+    }, 45_000);
+    this.watchdogTimer.unref?.();
     return { host: this.host, port: this.boundPort };
   }
 
   async stop() {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     await this.stopWorker();
     for (const res of this.sseClients) {
       try { res.end(); } catch {}

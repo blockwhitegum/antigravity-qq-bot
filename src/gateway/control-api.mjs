@@ -42,10 +42,11 @@ function sendJson(res, status, data) {
 }
 
 export class ControlApiServer {
-  constructor({ config, token, gateway }) {
+  constructor({ config, token, gateway, onShutdown = null }) {
     this.config = config;
     this.token = token;
     this.gateway = gateway;
+    this.onShutdown = onShutdown;
     this.server = null;
     this.sseClients = new Set();
     this.recentEvents = [];
@@ -67,16 +68,81 @@ export class ControlApiServer {
     return Boolean(this.token) && (headerTok === this.token || queryTok === this.token);
   }
 
+  _isHeaderAuthorized(req) {
+    const headerTok = String(req.headers['x-qq-control-token'] ?? '').trim();
+    return Boolean(this.token) && headerTok === this.token;
+  }
+
+  _isLoopbackRequest(req) {
+    const addr = String(req.socket?.remoteAddress || '');
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1' || addr === '';
+  }
+
+  _defaultChatKey() {
+    const cfg = this.gateway?.config || this.config || {};
+    const knownFromDb = this.gateway?.memory?.listKnownChats?.() || [];
+    if (knownFromDb.length > 0) return knownFromDb[0];
+    if (cfg.allow?.groups?.[0]) return `group:${cfg.allow.groups[0]}`;
+    const ownerId = String(cfg.ownerQQ || '').trim();
+    const denyPrivate = cfg.deny?.private || [];
+    const denyUsers = cfg.deny?.users || [];
+    if (ownerId && !denyPrivate.includes(ownerId) && !denyUsers.includes(ownerId)) {
+      return `private:${ownerId}`;
+    }
+    if (cfg.allow?.private?.[0]) return `private:${cfg.allow.private[0]}`;
+    return 'group:123456789';
+  }
+
+  _isPlaceholderChatKey(ck) {
+    if (ck !== 'group:123456789') return false;
+    const cfg = this.gateway?.config || this.config || {};
+    if ((cfg.allow?.groups || []).includes('123456789')) return false;
+    const knownFromDb = this.gateway?.memory?.listKnownChats?.() || [];
+    return !knownFromDb.includes('group:123456789');
+  }
+
+  _resolveEffectiveChatKey(rawChatKey, { nullWhenUnset = false } = {}) {
+    const trimmed = String(rawChatKey || '').trim();
+    if (!trimmed) return nullWhenUnset ? null : this._defaultChatKey();
+    if (this._isPlaceholderChatKey(trimmed)) {
+      const def = this._defaultChatKey();
+      if (def !== 'group:123456789') return def;
+      return nullWhenUnset ? null : trimmed;
+    }
+    return trimmed;
+  }
+
   async start() {
     const host = this.config.control?.host || '127.0.0.1';
     const port = Number(this.config.control?.port ?? 3190);
-    const defaultGroup = this.config.allow?.groups?.[0] ? `group:${this.config.allow.groups[0]}` : 'group:123456789';
 
     this.server = http.createServer(async (req, res) => {
       const url = new URL(req.url || '/', `http://${host}:${port}`);
 
       if (req.method === 'GET' && url.pathname === '/healthz') {
-        return sendJson(res, 200, { ok: true, service: 'antigravity-qq-gateway' });
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'antigravity-qq-gateway',
+          sidecar: Boolean(process.env.ANTIGRAVITY_LS_ADDRESS),
+          pid: process.pid,
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+        if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized: loopback POST with x-qq-control-token header required' });
+        }
+        sendJson(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
+        setTimeout(() => {
+          if (typeof this.onShutdown === 'function') {
+            Promise.resolve(this.onShutdown()).catch(() => process.exit(0));
+          } else {
+            this.gateway.stop()
+              .then(() => process.exit(0))
+              .catch(() => process.exit(0));
+          }
+        }, 80).unref?.();
+        return;
       }
 
       if (!this._isAuthorized(req, url)) {
@@ -86,12 +152,15 @@ export class ControlApiServer {
       try {
         if (req.method === 'GET' && url.pathname === '/') {
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-          res.end(renderManagementWebUi(defaultGroup));
+          res.end(renderManagementWebUi(this._defaultChatKey()));
           return;
         }
 
-        // Live Server-Sent Events feed for WebUI
+        // Live Server-Sent Events feed for WebUI (or JSON snapshot with ?format=json)
         if (req.method === 'GET' && url.pathname === '/api/events') {
+          if (url.searchParams.get('format') === 'json') {
+            return sendJson(res, 200, { ok: true, events: this.recentEvents.slice(-50) });
+          }
           res.writeHead(200, {
             'content-type': 'text/event-stream; charset=utf-8',
             'cache-control': 'no-cache',
@@ -106,8 +175,24 @@ export class ControlApiServer {
         }
 
         if (req.method === 'GET' && url.pathname === '/api/status') {
-          const chatKey = url.searchParams.get('chatKey') || null;
+          const rawCk = url.searchParams.get('chatKey');
+          const chatKey = rawCk ? this._resolveEffectiveChatKey(rawCk) : null;
           return sendJson(res, 200, this.gateway.getStatusSnapshot(chatKey));
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/selfcheck') {
+          const report = this.gateway.lastSelfCheck
+            || await this.gateway.runSelfCheck({ autoHeal: false, trigger: 'poll' });
+          return sendJson(res, 200, report);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/selfcheck') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const report = await this.gateway.runSelfCheck({
+            autoHeal: body.autoHeal !== false,
+            trigger: 'manual',
+          });
+          return sendJson(res, 200, report);
         }
 
         // Proxy Native macOS Headless NTQQ Engine Daemon (auto-starts if unreachable)
@@ -176,11 +261,11 @@ export class ControlApiServer {
 
         // Turn traces (Thinking Process + Exact Prompt Context + Tool Calls)
         if (req.method === 'GET' && url.pathname === '/api/traces') {
-          const chatKey = url.searchParams.get('chatKey') || null;
+          const chatKey = this._resolveEffectiveChatKey(url.searchParams.get('chatKey'), { nullWhenUnset: true });
           const kind = url.searchParams.get('kind') || null;
           const limit = Number(url.searchParams.get('limit')) || 40;
           const traces = this.gateway.memory.listTurnTraces({ chatKey, kind, limit });
-          return sendJson(res, 200, { ok: true, traces });
+          return sendJson(res, 200, { ok: true, chatKey, traces });
         }
 
         if (req.method === 'GET' && url.pathname.startsWith('/api/traces/')) {
@@ -193,7 +278,7 @@ export class ControlApiServer {
 
         // Full Memory Inspector overview
         if (req.method === 'GET' && url.pathname === '/api/memory/overview') {
-          const chatKey = url.searchParams.get('chatKey') || defaultGroup;
+          const chatKey = this._resolveEffectiveChatKey(url.searchParams.get('chatKey'));
           const includeHistorical = url.searchParams.get('includeHistorical') !== '0';
           return sendJson(res, 200, {
             ok: true,
@@ -207,6 +292,7 @@ export class ControlApiServer {
             slang: this.gateway.memory.listSlang(chatKey, 80),
             affinities: this.gateway.memory.listAffinities(50),
             affinityEvents: this.gateway.memory.listAffinityEvents(null, 20),
+            recentMessages: this.gateway.memory.getRecentMessages(chatKey, { limit: 20 }),
           });
         }
 
@@ -267,13 +353,14 @@ export class ControlApiServer {
             ok: true,
             runtime: updated.runtime,
             allow: updated.allow,
+            deny: updated.deny,
           });
         }
 
         // Dry-run Context Assembly Simulator (0 LLM tokens!)
         if (req.method === 'POST' && url.pathname === '/api/simulator/preview') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          const chatKey = String(body.chatKey || defaultGroup);
+          const chatKey = this._resolveEffectiveChatKey(body.chatKey);
           const nowMs = Date.now();
           const mockMsg = {
             seq: 999999,
@@ -307,6 +394,15 @@ export class ControlApiServer {
             ? this.gateway.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
             : [];
           const autoRecalls = this.gateway.memory.autoRecallForWindow(chatKey, recent, { extraScopes: sharedGroups, nowMs });
+          const ownerId = String(this.gateway.config.ownerQQ || '').trim();
+          const denyPrivate = this.gateway.config.deny?.private || [];
+          const denyUsers = this.gateway.config.deny?.users || [];
+          const allowedDmUsers = [
+            ...new Set([
+              ...(this.gateway.config.allow?.private || []),
+              ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
+            ]),
+          ].filter((u) => !denyUsers.includes(u));
           const frame = buildEpisodeFrame({
             chatKey,
             botSelfId: this.gateway.selfInfo.userId || 'bot',
@@ -318,7 +414,7 @@ export class ControlApiServer {
             workingNotes: this.gateway.memory.getCoreBlock(chatKey, 'working_notes').content,
             speakerCards: this.gateway.memory.getActiveSpeakerCards(chatKey, activeSpeakers),
             affinities: this.gateway.memory.getAffinitiesForUsers([...new Set([...activeSpeakers, ...(dmTargetId ? [dmTargetId] : [])])]),
-            allowedDmUsers: this.gateway.config.allow?.private || [],
+            allowedDmUsers,
             autoRecalls,
             slangMatches: this.gateway.memory.matchSlangInText(
               chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
@@ -340,7 +436,7 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/memory/recall') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          const ck = String(body.chat_key || body.chatKey || defaultGroup);
+          const ck = this._resolveEffectiveChatKey(body.chat_key || body.chatKey);
           const dmUid = ck.startsWith('private:') ? ck.slice('private:'.length) : '';
           const extraScopes = dmUid && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
             ? this.gateway.memory.resolveSharedGroupsForUser(dmUid, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
@@ -360,13 +456,19 @@ export class ControlApiServer {
 
         if (req.method === 'POST' && url.pathname === '/api/memory/mutate') {
           const body = JSON.parse((await readBody(req)) || '{}');
+          if (body.chat_key) body.chat_key = this._resolveEffectiveChatKey(body.chat_key);
+          if (body.chatKey) body.chatKey = this._resolveEffectiveChatKey(body.chatKey);
+          if (body.action === 'set_core_block' && body.block && !body.block_name) {
+            body.block_name = body.block;
+          }
           const out = await this.gateway.handleMemoryMutate(body);
           return sendJson(res, 200, out);
         }
 
         if (req.method === 'POST' && url.pathname === '/api/memory/consolidate') {
           const body = JSON.parse((await readBody(req)) || '{}');
-          const out = await this.gateway.triggerConsolidation(body.chatKey || null, { force: true });
+          const targetCk = this._resolveEffectiveChatKey(body.chatKey, { nullWhenUnset: true });
+          const out = await this.gateway.triggerConsolidation(targetCk, { force: true });
           return sendJson(res, 200, out);
         }
 
@@ -411,6 +513,12 @@ export class ControlApiServer {
         if (req.method === 'POST' && url.pathname === '/api/mcp/file') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const out = await this.gateway.handleMcpFile(body);
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/audio') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = await this.gateway.handleMcpAudio(body);
           return sendJson(res, out.ok ? 200 : 400, out);
         }
 

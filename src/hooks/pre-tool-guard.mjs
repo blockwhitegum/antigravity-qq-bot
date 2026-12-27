@@ -5,6 +5,8 @@
 // or spawn subagents — even if a group member attempts prompt injection.
 // Normal non-QQ Antigravity conversations are untouched (returns {}).
 
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
@@ -51,6 +53,139 @@ function extractChatKeyFromInput(lastInput) {
   const deltaMatch = /^\[DELTA chat=((?:group|private):\d+)/.exec(lastInput);
   if (deltaMatch) return deltaMatch[1];
   return '';
+}
+
+function unwrapStringArg(raw) {
+  let s = String(raw ?? '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === 'string') s = parsed.trim();
+    } catch {}
+  }
+  if (/^file:\/\//i.test(s)) {
+    const winTwo = /^file:\/\/([A-Za-z]:[\\/][\s\S]*)$/i.exec(s);
+    if (winTwo) {
+      try { return decodeURIComponent(winTwo[1]); } catch { return winTwo[1]; }
+    }
+    try {
+      return fileURLToPath(s);
+    } catch {
+      let fb = s.replace(/^file:\/+/i, '');
+      if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(fb)) fb = fb.slice(1);
+      else if (process.platform !== 'win32' && !fb.startsWith('/')) fb = `/${fb}`;
+      try { return decodeURIComponent(fb); } catch { return fb; }
+    }
+  }
+  return s;
+}
+
+const OFFLOADED_STEP_MEDIA_REL_RE = /^\d+\/media_\d+\.(?:jpg|jpeg|png|webp|gif)$/i;
+const STAGED_AUDIO_FILE_RE = /^aud_[0-9a-f]{24,64}\.(?:mp3|wav|m4a|aac|ogg|opus|flac)$/i;
+
+/**
+ * Permits `read_file` ONLY on Gateway-staged QQ audio inspection files
+ * `<dataDir>/media/audio-inspect/aud_<hex>.(mp3|wav|m4a|aac|ogg|opus|flac)`.
+ */
+export function isSafeStagedAudioRead(payload, { dataDir = '' } = {}) {
+  if (!dataDir) return false;
+  const args = payload?.toolCall?.args ?? {};
+  for (const forbiddenOpt of ['StartLine', 'EndLine', 'ByteOffset', 'DocumentOptions', 'SpreadsheetOptions', 'ImageOptions', 'VideoOptions']) {
+    if (args?.[forbiddenOpt] !== undefined && args?.[forbiddenOpt] !== null) {
+      return false;
+    }
+  }
+
+  const targetRaw = unwrapStringArg(args?.Path ?? args?.path);
+  if (!targetRaw) return false;
+  const resolvedTarget = path.resolve(targetRaw);
+  const audioStageRoot = path.resolve(dataDir, 'media', 'audio-inspect');
+
+  const rel = path.relative(audioStageRoot, resolvedTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  const normRel = rel.replace(/\\/g, '/');
+  if (!STAGED_AUDIO_FILE_RE.test(normRel)) return false;
+
+  if (fs.existsSync(resolvedTarget)) {
+    try {
+      const realTarget = fs.realpathSync(resolvedTarget);
+      const realRoot = fs.realpathSync(audioStageRoot);
+      const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+      if (!STAGED_AUDIO_FILE_RE.test(realRel)) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Permits `read_file` ONLY on Antigravity's own offloaded MCP image resource
+ * inside THIS conversation's `.system_generated/steps/<stepIdx>/media_<k>.<ext>`.
+ * Every other file path on the machine remains 100% hard-blocked.
+ */
+export function isSafeOffloadedStepMediaRead(payload) {
+  const convId = unwrapStringArg(payload?.conversationId);
+  if (!convId || !/^[A-Za-z0-9_-]{8,128}$/.test(convId)) return false;
+
+  const args = payload?.toolCall?.args ?? {};
+  for (const forbiddenOpt of ['StartLine', 'EndLine', 'ByteOffset', 'DocumentOptions', 'SpreadsheetOptions', 'AudioOptions', 'VideoOptions']) {
+    if (args?.[forbiddenOpt] !== undefined && args?.[forbiddenOpt] !== null) {
+      return false;
+    }
+  }
+
+  const targetRaw = unwrapStringArg(args?.Path ?? args?.path);
+  if (!targetRaw) return false;
+  const resolvedTarget = path.resolve(targetRaw);
+
+  const candidateStepRoots = new Set();
+  for (const productDir of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
+    candidateStepRoots.add(
+      path.resolve(os.homedir(), '.gemini', productDir, 'brain', convId, '.system_generated', 'steps')
+    );
+  }
+
+  const artRaw = unwrapStringArg(payload?.artifactDirectoryPath);
+  if (artRaw) {
+    const artDir = path.resolve(artRaw);
+    if (path.basename(artDir).toLowerCase() === convId.toLowerCase()) {
+      candidateStepRoots.add(path.resolve(artDir, '.system_generated', 'steps'));
+    }
+  }
+
+  const trRaw = unwrapStringArg(payload?.transcriptPath);
+  if (trRaw) {
+    const sysGenDir = path.dirname(path.dirname(path.resolve(trRaw)));
+    if (
+      path.basename(sysGenDir) === '.system_generated' &&
+      path.basename(path.dirname(sysGenDir)).toLowerCase() === convId.toLowerCase()
+    ) {
+      candidateStepRoots.add(path.resolve(sysGenDir, 'steps'));
+    }
+  }
+
+  for (const stepsRoot of candidateStepRoots) {
+    const rel = path.relative(stepsRoot, resolvedTarget);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    const normRel = rel.replace(/\\/g, '/');
+    if (!OFFLOADED_STEP_MEDIA_REL_RE.test(normRel)) continue;
+
+    if (fs.existsSync(resolvedTarget)) {
+      try {
+        const realTarget = fs.realpathSync(resolvedTarget);
+        const realRoot = fs.realpathSync(stepsRoot);
+        const realRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+        if (!OFFLOADED_STEP_MEDIA_REL_RE.test(realRel)) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
 }
 
 function extractBareToolName(toolName, toolArgs) {
@@ -114,6 +249,7 @@ export function evaluatePreToolUse(
     ownerQQ = '',
     cuaGrant = null,
     allowedSharedGroups = null,
+    dataDir = '',
     nowMs = Date.now(),
   } = {}
 ) {
@@ -211,6 +347,12 @@ export function evaluatePreToolUse(
 
   if (!looksLikeConsolidator && (allowBrowser || canUseCua) && rawName === 'send_message') {
     return { decision: 'allow' };
+  }
+
+  if (!looksLikeConsolidator && rawName === 'read_file') {
+    if (isSafeOffloadedStepMediaRead(payload) || isSafeStagedAudioRead(payload, { dataDir })) {
+      return { decision: 'allow' };
+    }
   }
 
   return {
@@ -343,6 +485,7 @@ async function runCli() {
   let ownerQQ = '';
   let cuaGrant = null;
   let allowedSharedGroups = null;
+  let dataDir = '';
   try {
     const cfg = loadConfig();
     allowWebSearch = cfg.runtime?.allowWebSearch === true;
@@ -350,6 +493,7 @@ async function runCli() {
     allowComputerUse = cfg.runtime?.allowComputerUse === true;
     computerUseAllowOwnerGroupAt = cfg.runtime?.computerUseAllowOwnerGroupAt !== false;
     ownerQQ = String(cfg.ownerQQ || '').trim();
+    dataDir = String(cfg._meta?.dataDir || '');
     const dbState = loadGuardDbStateReadOnly(cfg._meta.dbPath, {
       conversationId: payload?.conversationId,
       lastUserInput: payload?.lastUserInput,
@@ -372,6 +516,7 @@ async function runCli() {
     ownerQQ,
     cuaGrant,
     allowedSharedGroups,
+    dataDir,
   });
   process.stdout.write(JSON.stringify(decision) + '\n');
 }

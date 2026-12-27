@@ -12,6 +12,8 @@ struct QQLoginView: View {
         case "qr_scanned": return ("已扫码待确认", AuroraTheme.accentCyan)
         case "logging_in", "session_init": return ("登录中", AuroraTheme.accentCyan)
         case "qr_expired": return ("二维码过期", AuroraTheme.accentRose)
+        case "reconnecting": return ("断线重连中", AuroraTheme.accentAmber)
+        case "kicked": return ("登录已失效", AuroraTheme.accentRose)
         case "error", "unavailable": return ("异常", AuroraTheme.accentRose)
         default: return ("待启动", AuroraTheme.textMuted)
         }

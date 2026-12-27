@@ -6,7 +6,8 @@
   },
   "deny": {
     "groups": [],
-    "private": []
+    "private": [],
+    "users": []
   },
   "allowAllWhenEmpty": false,
   "botNames": [],

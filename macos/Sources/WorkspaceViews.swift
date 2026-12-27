@@ -61,6 +61,63 @@ struct OverviewWorkspaceView: View {
                     }
                 }
 
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("全链路主动自检与自动自愈 (每 60 秒自动巡检 · 0 Token)", systemImage: "stethoscope")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(AuroraTheme.accentTeal)
+                            if let overall = client.selfCheckReport?.overall {
+                                let badgeColor: Color = overall == "healthy"
+                                    ? AuroraTheme.accentGreen
+                                    : (overall == "error" ? AuroraTheme.accentRose : AuroraTheme.accentAmber)
+                                TagBadge(text: overall.uppercased(), color: badgeColor)
+                            }
+                            Spacer()
+                            Button(client.isRunningSelfCheck ? "自检中..." : "立即自检并自动修复") {
+                                Task { await client.runSelfCheckNow(autoHeal: true) }
+                            }
+                            .buttonStyle(GlassSecondaryButtonStyle())
+                            .disabled(client.isRunningSelfCheck)
+                        }
+                        if let sc = client.selfCheckReport, let checks = sc.checks, !checks.isEmpty {
+                            if let healed = sc.healedActions, !healed.isEmpty {
+                                Text("自动修复: \(healed.joined(separator: "；"))")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(AuroraTheme.accentCyan)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(checks) { item in
+                                    let icon = item.status == "ok" ? "checkmark.circle.fill"
+                                        : (item.status == "action_required" ? "key.fill"
+                                        : (item.status == "warn" ? "exclamationmark.triangle.fill" : "xmark.octagon.fill"))
+                                    let iconColor: Color = item.status == "ok" ? AuroraTheme.accentGreen
+                                        : (item.status == "error" ? AuroraTheme.accentRose : AuroraTheme.accentAmber)
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: icon)
+                                            .foregroundStyle(iconColor)
+                                            .frame(width: 16)
+                                        Text("[\(item.title)]")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(AuroraTheme.textPrimary)
+                                        Text(item.detail)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(AuroraTheme.textMuted)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(AuroraTheme.innerFill))
+                        } else {
+                            Text("等待 60 秒自动巡检或点击「立即自检并自动修复」...")
+                                .font(.system(size: 12))
+                                .foregroundStyle(AuroraTheme.textMuted)
+                        }
+                    }
+                }
+
                 HStack(alignment: .top, spacing: 16) {
                     GlassCard {
                         VStack(alignment: .leading, spacing: 10) {
@@ -730,6 +787,7 @@ struct SettingsWorkspaceView: View {
     @ObservedObject var client: BackendClient
     @State private var groupsInput = ""
     @State private var privateInput = ""
+    @State private var denyUsersInput = ""
 
     private let chatModels = [
         "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high",
@@ -772,8 +830,11 @@ struct SettingsWorkspaceView: View {
                             LabeledField("允许群白名单（逗号分隔）") {
                                 TextField("如 123456789", text: $groupsInput).textFieldStyle(.roundedBorder)
                             }
-                            LabeledField("允许私聊白名单（留空拒接）") {
-                                TextField("留空则不接私聊", text: $privateInput).textFieldStyle(.roundedBorder)
+                            LabeledField("允许私聊白名单（留空仅管理员可私聊）") {
+                                TextField("留空仅允许管理员私聊", text: $privateInput).textFieldStyle(.roundedBorder)
+                            }
+                            LabeledField("群友黑名单（不理会指定 QQ，逗号分隔）") {
+                                TextField("如 111111111", text: $denyUsersInput).textFieldStyle(.roundedBorder)
                             }
                             HStack(spacing: 12) {
                                 LabeledField("管理员 QQ (ownerQQ)") {
@@ -872,6 +933,7 @@ struct SettingsWorkspaceView: View {
                     Button("保存配置并热生效") {
                         client.allowGroups = groupsInput.split { $0 == "," || $0 == " " || $0 == ";" }.map(String.init).filter { !$0.isEmpty }
                         client.allowPrivate = privateInput.split { $0 == "," || $0 == " " || $0 == ";" }.map(String.init).filter { !$0.isEmpty }
+                        client.denyUsers = denyUsersInput.split { $0 == "," || $0 == " " || $0 == ";" }.map(String.init).filter { !$0.isEmpty }
                         Task { await client.saveAllSettings() }
                     }
                     .buttonStyle(AuroraPrimaryButtonStyle())
@@ -888,6 +950,7 @@ struct SettingsWorkspaceView: View {
                 await client.loadCuaStatus(force: true)
                 groupsInput = client.allowGroups.joined(separator: ", ")
                 privateInput = client.allowPrivate.joined(separator: ", ")
+                denyUsersInput = client.denyUsers.joined(separator: ", ")
             }
         }
     }

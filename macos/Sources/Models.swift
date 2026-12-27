@@ -85,6 +85,8 @@ struct NtqqStatus: Codable, Equatable {
     var selfUid: String?
     var selfNick: String?
     var avatarUrl: String?
+    var msfOnline: Bool?
+    var kickedOffline: Bool?
     var reverseWsUrl: String?
     var reverseWsConnected: Bool?
     var qr: NtqqQrInfo?
@@ -104,11 +106,38 @@ struct NtqqStatus: Codable, Equatable {
     )
 }
 
+struct GatewayEventSnapshot: Codable {
+    var type: String?
+    var summary: String?
+    var tsMs: Double?
+}
+
+struct SelfCheckItem: Codable, Identifiable {
+    var id: String
+    var title: String
+    var status: String
+    var detail: String
+    var latencyMs: Int?
+}
+
+struct SelfCheckReport: Codable {
+    var ok: Bool?
+    var overall: String?
+    var summary: String?
+    var trigger: String?
+    var tsMs: Double?
+    var healedActions: [String]?
+    var checks: [SelfCheckItem]?
+}
+
 struct GatewayStatus: Codable {
     var ok: Bool?
     var onebot: OneBotStatus?
     var runtime: RuntimeStatus?
     var knownChats: [String]?
+    var activeChatKey: String?
+    var recentEvents: [GatewayEventSnapshot]?
+    var selfCheck: SelfCheckReport?
     var memory: MemoryStats?
     var router: RouterSnapshot?
 
@@ -388,6 +417,7 @@ struct AppConfigPayload: Codable {
     var ownerQQ: String?
     var botNames: [String]?
     var allow: AllowBlock?
+    var deny: DenyBlock?
     var onebot: OneBotBlock?
     var runtime: RuntimeBlock?
     var social: SocialBlock?
@@ -400,6 +430,10 @@ struct AppConfigPayload: Codable {
             case groups
             case privateList = "private"
         }
+    }
+
+    struct DenyBlock: Codable {
+        var users: [String]?
     }
 
     struct OneBotBlock: Codable {

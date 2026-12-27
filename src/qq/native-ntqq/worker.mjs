@@ -28,8 +28,8 @@ const machineIdPath = path.join(dataDir, 'machine-id.txt');
 const lastLoginPath = path.join(dataDir, 'last-login.json');
 const uinUidCachePath = path.join(dataDir, 'uin-uid-cache.json');
 const msgIdCounterPath = path.join(dataDir, 'msg-id-counter.txt');
-const reverseWsUrl = String(config.reverseWsUrl || 'ws://127.0.0.1:3021/onebot/v11/ws');
-const reverseWsToken = String(config.reverseWsToken || '');
+let reverseWsUrl = String(config.reverseWsUrl || 'ws://127.0.0.1:3021/onebot/v11/ws');
+let reverseWsToken = String(config.reverseWsToken || '');
 
 fs.mkdirSync(globalDir, { recursive: true });
 fs.mkdirSync(accountsRootDir, { recursive: true });
@@ -85,6 +85,7 @@ const msgCache = new MsgCache({ capacity: 2000, startId: loadInitialShortId() })
 const memberNameMap = new Map();
 const pendingSends = new Set();
 const pendingMediaDownloads = new Map();
+const pendingPttTranslations = new Map();
 let uinUidSaveTimer = null;
 let msgIdSaveTimer = null;
 
@@ -151,6 +152,7 @@ let wrapper = null;
 let engine = null;
 let netSvc = null;
 let loginSvc = null;
+let startupSession = null;
 let session = null;
 let msgSvc = null;
 let groupSvc = null;
@@ -175,13 +177,60 @@ let sessionActivated = false;
 let activatingSession = false;
 let shuttingDown = false;
 let loginConnected = false;
+let msfOnline = false;
+let msfRecoveryTimer = null;
+let kickedOffline = false;
 let pendingQrRequest = false;
 let forceQrRequest = false;
 let autoQuickLoginAttempted = false;
 let quickLoginFallbackTimer = null;
 let lastQuickLoginAttemptUin = '';
 let loginListPoll = null;
+let activeProbeTimer = null;
+let lastSelfCheckAtMs = 0;
+let lastSelfCheckOk = true;
 let lastError = '';
+
+function clearMsfRecoveryTimer() {
+  if (msfRecoveryTimer) {
+    clearTimeout(msfRecoveryTimer);
+    msfRecoveryTimer = null;
+  }
+}
+
+function disconnectReverseWs() {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (wsHeartbeatTimer) {
+    clearInterval(wsHeartbeatTimer);
+    wsHeartbeatTimer = null;
+  }
+  wsConnected = false;
+  if (ws) {
+    const sock = ws;
+    ws = null;
+    try { sock.close(); } catch {}
+  }
+}
+
+function handleKickedOffline(rawInfo, source = 'kernel') {
+  const info = (rawInfo && typeof rawInfo === 'object') ? rawInfo : {};
+  const title = safeStr(info.tipsTitle || '').trim();
+  const desc = safeStr(info.tipsDesc || info.errMsg || info.msg || '').trim();
+  const reason = [title, desc].filter(Boolean).join('：') || 'QQ 登录态已失效或已在其他设备登录，请重新扫码登录';
+  emitLog('warn', `Account kicked/invalidated (${source}): ${reason} raw=${JSON.stringify(rawInfo || {}).slice(0, 260)}`);
+  clearMsfRecoveryTimer();
+  clearQuickLoginTimer();
+  kickedOffline = true;
+  msfOnline = false;
+  sessionActivated = false;
+  lastQr = null;
+  lastError = reason;
+  disconnectReverseWs();
+  setState('kicked', reason);
+}
 
 function loadSavedLogin() {
   try {
@@ -407,6 +456,10 @@ function reportStatus(extra = {}) {
     selfUid,
     selfNick,
     avatarUrl,
+    msfOnline,
+    kickedOffline,
+    lastSelfCheckAtMs,
+    lastSelfCheckOk,
     reverseWsUrl,
     reverseWsConnected: wsConnected,
     rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
@@ -691,7 +744,7 @@ function resizeAndReadImage(filePath, cacheKey) {
   }
 
   const buf = fs.readFileSync(finalPath);
-  if (buf.length === 0 || buf.length > 4 * 1024 * 1024) return null;
+  if (buf.length === 0 || buf.length > 8 * 1024 * 1024) return null;
   const mimeType = detectImageMime(buf, finalPath);
   return {
     ok: true,
@@ -718,21 +771,62 @@ function waitRichMediaDownload(ntMsgId, elementId, timeoutMs = 4500) {
   });
 }
 
-async function resolveAndResizeImage({ msg_id, msgId, index = 0, url = '', localPath = '' } = {}) {
+function findPicByMd5OnDisk(md5Hex) {
+  const cleanMd5 = safeStr(md5Hex).trim().toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(cleanMd5) || !selfUin) return '';
+  try {
+    const acctDir = path.join(accountsRootDir, selfUin);
+    if (!fs.existsSync(acctDir)) return '';
+    const stack = [acctDir];
+    let visited = 0;
+    while (stack.length > 0 && visited < 80) {
+      const dir = stack.pop();
+      visited += 1;
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, d.name);
+        if (d.isDirectory()) {
+          if (d.name !== 'logs' && d.name !== 'db' && d.name !== 'gpro') stack.push(full);
+        } else if (d.isFile() && d.name.toLowerCase().startsWith(cleanMd5)) {
+          try {
+            if (fs.statSync(full).size > 64) return full;
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+  return '';
+}
+
+async function resolveAndResizeImage({
+  msg_id,
+  msgId,
+  index = 0,
+  url = '',
+  localPath = '',
+  ntMsgId = '',
+  elementId = '',
+  md5 = '',
+  chatType = 0,
+  peerUid = '',
+} = {}) {
   const lookupId = safeStr(msg_id || msgId).trim();
-  const entry = lookupId ? msgCache.resolve(lookupId) : null;
+  const ntLookup = safeStr(ntMsgId).trim();
+  const entry = (lookupId ? msgCache.resolve(lookupId) : null) || (ntLookup ? msgCache.resolve(ntLookup) : null);
   const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
   const picEls = rawEls.filter((e) => Number(e?.elementType) === 2 && e.picElement);
   const el = picEls[index] || picEls[0] || null;
   const pe = el?.picElement || null;
-  const cacheKey = `${safeStr(entry?.ntMsgId || lookupId || Date.now())}_${index}`;
+  const targetNtMsgId = safeStr(entry?.ntMsgId || ntLookup).trim();
+  const targetElementId = safeStr(el?.elementId || elementId).trim();
+  const targetMd5 = safeStr(pe?.md5HexStr || md5).trim().toLowerCase();
+  const cacheKey = `${safeStr(targetNtMsgId || targetMd5 || lookupId || Date.now())}_${index}`;
 
-  // 1. Check already-cached or existing local paths first (0ms)
   const localCandidates = [
     path.join(mediaCacheDir, `${cacheKey}.jpg`),
     safeStr(localPath).trim(),
     safeStr(pe?.sourcePath).trim(),
     ...extractThumbPaths(pe?.thumbPath),
+    targetMd5 ? findPicByMd5OnDisk(targetMd5) : '',
   ].filter(Boolean);
 
   for (const p of localCandidates) {
@@ -740,20 +834,25 @@ async function resolveAndResizeImage({ msg_id, msgId, index = 0, url = '', local
     if (res) return res;
   }
 
-  // 2. Ask NTQQ kernel to download the rich media element over signed MSF
-  if (entry?.ntMsgId && el?.elementId && msgSvc && typeof msgSvc.getRichMediaElement === 'function') {
+  const targetChatType = Number(entry?.chatType || chatType) || 2;
+  let targetPeerUid = safeStr(entry?.peerUid || peerUid).trim();
+  if (targetChatType === 1 && /^\d+$/.test(targetPeerUid)) {
+    targetPeerUid = (await ensureUidForUin(targetPeerUid)) || targetPeerUid;
+  }
+
+  if (targetNtMsgId && targetElementId && targetPeerUid && msgSvc && typeof msgSvc.getRichMediaElement === 'function') {
     for (const [downType, thumbSize] of [[1, 0], [2, 720]]) {
-      const waiter = waitRichMediaDownload(entry.ntMsgId, el.elementId, 4500);
+      const waiter = waitRichMediaDownload(targetNtMsgId, targetElementId, 4500);
       try {
         const ret = msgSvc.getRichMediaElement({
           fileModelId: '0',
           downSourceType: 0,
           downloadSourceType: 0,
           triggerType: 1,
-          msgId: String(entry.ntMsgId),
-          chatType: Number(entry.chatType) || 2,
-          peerUid: String(entry.peerUid || ''),
-          elementId: String(el.elementId),
+          msgId: targetNtMsgId,
+          chatType: targetChatType,
+          peerUid: targetPeerUid,
+          elementId: targetElementId,
           downloadType: downType,
           downType,
           thumbSize,
@@ -767,8 +866,12 @@ async function resolveAndResizeImage({ msg_id, msgId, index = 0, url = '', local
         const res = resizeAndReadImage(downloadedPath, cacheKey);
         if (res) return res;
       }
-      // Also re-check sourcePath/thumbPath in case NTQQ wrote directly without callback path
-      for (const p of [safeStr(pe?.sourcePath).trim(), ...extractThumbPaths(pe?.thumbPath)].filter(Boolean)) {
+      for (const p of [
+        safeStr(localPath).trim(),
+        safeStr(pe?.sourcePath).trim(),
+        ...extractThumbPaths(pe?.thumbPath),
+        targetMd5 ? findPicByMd5OnDisk(targetMd5) : '',
+      ].filter(Boolean)) {
         const res = resizeAndReadImage(p, cacheKey);
         if (res) return res;
       }
@@ -797,7 +900,7 @@ async function resolveAndResizeImage({ msg_id, msgId, index = 0, url = '', local
       if (!resp.ok) continue;
       const arrBuf = await resp.arrayBuffer();
       const buf = Buffer.from(arrBuf);
-      if (buf.length < 64 || buf.length > 12 * 1024 * 1024) continue;
+      if (buf.length < 64 || buf.length > 16 * 1024 * 1024) continue;
       const rawFile = path.join(mediaCacheDir, `${cacheKey}.raw`);
       fs.writeFileSync(rawFile, buf);
       const res = resizeAndReadImage(rawFile, cacheKey);
@@ -960,6 +1063,207 @@ async function resolveAndParseFile({
   }
 
   return { ok: false, error: `无法下载或读取文件 (msg_id=${lookupId || 'unknown'}, name=${resolvedName || 'unknown'})` };
+}
+
+function waitPttTranslation(ntMsgId, timeoutMs = 4500) {
+  const key = safeStr(ntMsgId).trim();
+  if (!key) return Promise.resolve('');
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const arr = pendingPttTranslations.get(key) || [];
+      pendingPttTranslations.set(key, arr.filter((w) => w.resolve !== resolve));
+      resolve('');
+    }, timeoutMs);
+    timer.unref?.();
+    const list = pendingPttTranslations.get(key) || [];
+    list.push({ resolve, timer });
+    pendingPttTranslations.set(key, list);
+  });
+}
+
+async function resolveAndDownloadAudio({
+  msg_id,
+  msgId,
+  index = 0,
+  localPath = '',
+  url = '',
+  fileName = '',
+  md5 = '',
+  ntMsgId = '',
+  elementId = '',
+  chatType = 0,
+  peerUid = '',
+  duration = 0,
+  existingText = '',
+  translateText = true,
+} = {}) {
+  const lookupId = safeStr(msg_id || msgId).trim();
+  const ntLookup = safeStr(ntMsgId).trim();
+  const entry = (lookupId ? msgCache.resolve(lookupId) : null) || (ntLookup ? msgCache.resolve(ntLookup) : null);
+  const rawEls = Array.isArray(entry?.raw?.elements) ? entry.raw.elements : [];
+  const pttEls = rawEls.filter((e) => Number(e?.elementType) === 4 && e.pttElement);
+  const fileEls = rawEls.filter((e) => Number(e?.elementType) === 3 && e.fileElement);
+
+  if (pttEls.length === 0 && (fileEls.length > 0 || (fileName && !/\.(amr|silk|slk|ptt)$/i.test(fileName) && !existingText && !duration))) {
+    const dl = await resolveAndParseFile({
+      msg_id: lookupId,
+      index,
+      localPath,
+      fileName,
+      ntMsgId: ntLookup,
+      elementId,
+      chatType,
+      peerUid,
+      downloadOnly: true,
+    });
+    if (dl.ok && dl.localPath) {
+      return {
+        ok: true,
+        kind: 'audio_file',
+        localPath: dl.localPath,
+        fileName: dl.fileName || fileName,
+        sizeBytes: dl.sizeBytes || 0,
+        duration: Number(duration || 0) || 0,
+        transcript: '',
+      };
+    }
+  }
+
+  const el = pttEls[index] || pttEls[0] || null;
+  const ptt = el?.pttElement || null;
+  const targetNtMsgId = safeStr(entry?.ntMsgId || ntLookup).trim();
+  const targetElementId = safeStr(el?.elementId || elementId).trim();
+  const targetMd5 = safeStr(ptt?.md5HexStr || md5).trim().toLowerCase();
+  const resolvedName = safeStr(ptt?.fileName || fileName || (targetMd5 ? `${targetMd5}.amr` : 'voice.amr')).trim();
+  const baseName = resolvedName ? path.basename(resolvedName) : 'voice.amr';
+  const resolvedDuration = Number(ptt?.duration || duration || 0) || 0;
+  let transcript = safeStr(ptt?.text || existingText).trim();
+
+  const targetChatType = Number(entry?.chatType || chatType) || 2;
+  let targetPeerUid = safeStr(entry?.peerUid || peerUid).trim();
+  if (targetChatType === 1 && /^\d+$/.test(targetPeerUid)) {
+    targetPeerUid = (await ensureUidForUin(targetPeerUid)) || targetPeerUid;
+  }
+
+  let asrPromise = Promise.resolve(transcript);
+  if (!transcript && translateText && el && targetNtMsgId && targetPeerUid && msgSvc && typeof msgSvc.translatePtt2Text === 'function') {
+    const waiter = waitPttTranslation(targetNtMsgId, 4500);
+    try {
+      const ret = msgSvc.translatePtt2Text(
+        targetNtMsgId,
+        { chatType: targetChatType, peerUid: targetPeerUid, guildId: '' },
+        el
+      );
+      if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+    } catch (err) {
+      emitLog('warn', `translatePtt2Text threw: ${err?.message || err}`);
+    }
+    asrPromise = waiter.then((t) => safeStr(t || ptt?.text || '').trim());
+  }
+
+  const findExistingAudioPath = () => {
+    const candidates = [
+      safeStr(localPath).trim(),
+      safeStr(ptt?.filePath).trim(),
+      (selfUin && baseName) ? path.join(accountsRootDir, selfUin, 'mobile_media', 'ptt', baseName) : '',
+      targetMd5 ? findPicByMd5OnDisk(targetMd5) : '',
+    ].filter(Boolean);
+    if (selfUin && baseName) {
+      try {
+        const acctDir = path.join(accountsRootDir, selfUin);
+        for (const d of fs.readdirSync(acctDir, { withFileTypes: true })) {
+          if (!d.isDirectory() || !d.name.startsWith('nt_qq')) continue;
+          for (const subKind of ['Ptt', 'File']) {
+            const pttDir = path.join(acctDir, d.name, 'nt_data', subKind);
+            if (!fs.existsSync(pttDir)) continue;
+            candidates.push(path.join(pttDir, baseName));
+            for (const sub of fs.readdirSync(pttDir, { withFileTypes: true })) {
+              if (!sub.isDirectory()) continue;
+              candidates.push(path.join(pttDir, sub.name, baseName));
+              candidates.push(path.join(pttDir, sub.name, 'Ori', baseName));
+            }
+          }
+        }
+      } catch {}
+    }
+    for (const p of candidates) {
+      try {
+        if (fs.existsSync(p)) {
+          const st = fs.statSync(p);
+          if (st.isFile() && st.size > 16) return p;
+        }
+      } catch {}
+    }
+    return '';
+  };
+
+  let foundPath = findExistingAudioPath();
+
+  if (!foundPath && targetNtMsgId && targetElementId && targetPeerUid && msgSvc && typeof msgSvc.getRichMediaElement === 'function') {
+    for (const downType of [1, 0]) {
+      const waiter = waitRichMediaDownload(targetNtMsgId, targetElementId, 6000);
+      try {
+        const ret = msgSvc.getRichMediaElement({
+          fileModelId: '0',
+          downSourceType: 0,
+          downloadSourceType: 0,
+          triggerType: 1,
+          msgId: targetNtMsgId,
+          chatType: targetChatType,
+          peerUid: targetPeerUid,
+          elementId: targetElementId,
+          downloadType: downType,
+          downType,
+          thumbSize: 0,
+        });
+        if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+      } catch (err) {
+        emitLog('warn', `getRichMediaElement(ptt,${downType}) threw: ${err?.message || err}`);
+      }
+      const dlPath = await waiter;
+      if (dlPath && fs.existsSync(dlPath) && fs.statSync(dlPath).size > 16) {
+        foundPath = dlPath;
+        break;
+      }
+      foundPath = findExistingAudioPath();
+      if (foundPath) break;
+    }
+  }
+
+  const cleanUrl = safeStr(url).trim();
+  if (!foundPath && (cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://'))) {
+    try {
+      const resp = await fetch(cleanUrl, { signal: AbortSignal.timeout(10_000) });
+      if (resp.ok) {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length > 16 && buf.length <= 25 * 1024 * 1024) {
+          const ext = path.extname(baseName) || '.amr';
+          const outRaw = path.join(mediaCacheDir, `raw_ptt_${safeStr(targetNtMsgId || lookupId || Date.now())}${ext}`);
+          fs.writeFileSync(outRaw, buf);
+          foundPath = outRaw;
+        }
+      }
+    } catch {}
+  }
+
+  transcript = (await asrPromise) || transcript;
+
+  if (!foundPath && !transcript) {
+    return { ok: false, error: `无法下载或识别语音 (msg_id=${lookupId || 'unknown'})` };
+  }
+
+  let sizeBytes = 0;
+  try { if (foundPath) sizeBytes = fs.statSync(foundPath).size; } catch {}
+
+  return {
+    ok: true,
+    kind: 'voice',
+    localPath: foundPath,
+    fileName: resolvedName,
+    sizeBytes,
+    duration: resolvedDuration,
+    transcript,
+  };
 }
 
 async function fetchGroupHistory(groupIdStr, { maxMessages = 400, maxPages = 20 } = {}) {
@@ -1244,7 +1548,8 @@ async function handleOneBotAction(packet) {
       return replyOk({ user_id: Number(selfUin) || 0, nickname: selfNick || selfUin });
     }
     if (action === 'get_status') {
-      return replyOk({ online: sessionActivated, good: sessionActivated });
+      const good = Boolean(sessionActivated && msfOnline && !kickedOffline);
+      return replyOk({ online: good, good });
     }
     if (action === 'get_group_list') {
       if (groups.length === 0) await refreshGroupList(true);
@@ -1400,6 +1705,11 @@ async function handleOneBotAction(packet) {
       if (!fileRes.ok) return replyErr(404, safeStr(fileRes.error || 'File not readable'));
       return replyOk(fileRes);
     }
+    if (action === 'get_msg_audio') {
+      const audioRes = await resolveAndDownloadAudio(params);
+      if (!audioRes.ok) return replyErr(404, safeStr(audioRes.error || 'Audio not available'));
+      return replyOk(audioRes);
+    }
     if (action === 'get_group_msg_history') {
       const hist = await fetchGroupHistory(safeStr(params.group_id || params.groupId), {
         maxMessages: Number(params.count || params.maxMessages) || 200,
@@ -1419,8 +1729,63 @@ async function handleOneBotAction(packet) {
   }
 }
 
+async function runActiveSessionSelfCheck() {
+  lastSelfCheckAtMs = Date.now();
+  if (shuttingDown || !sessionActivated || kickedOffline) {
+    lastSelfCheckOk = Boolean(sessionActivated && msfOnline && !kickedOffline);
+    reportStatus();
+    return {
+      ok: lastSelfCheckOk,
+      state,
+      msfOnline,
+      wsConnected,
+      kickedOffline,
+    };
+  }
+
+  try {
+    if (msgSvc && typeof msgSvc.startMsgSync === 'function') {
+      try { msgSvc.startMsgSync(); } catch {}
+    }
+    if (profileSvc && typeof profileSvc.getUserSimpleInfo === 'function' && selfUid) {
+      try { profileSvc.getUserSimpleInfo(true, [selfUid]); } catch {}
+    }
+    if (loginSvc && typeof loginSvc.getLoginList === 'function') {
+      await Promise.race([
+        loginSvc.getLoginList().catch(() => null),
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
+    }
+    if (!wsConnected) {
+      connectReverseWs();
+    }
+    if (!msfOnline && !msfRecoveryTimer) {
+      msfRecoveryTimer = setTimeout(() => {
+        msfRecoveryTimer = null;
+        if (!msfOnline && sessionActivated && !kickedOffline && !shuttingDown) {
+          emitLog('warn', 'Self-check detected MSF still offline; requesting daemon session recovery.');
+          ipcSend({ type: 'msf_reconnect_needed', uin: selfUin });
+        }
+      }, 25_000);
+      msfRecoveryTimer.unref?.();
+    }
+    lastSelfCheckOk = Boolean(msfOnline && !kickedOffline);
+  } catch (err) {
+    lastSelfCheckOk = false;
+    emitLog('warn', `Active session self-check warning: ${err?.message || err}`);
+  }
+  reportStatus();
+  return {
+    ok: lastSelfCheckOk,
+    state,
+    msfOnline,
+    wsConnected,
+    kickedOffline,
+  };
+}
+
 function connectReverseWs() {
-  if (shuttingDown || !sessionActivated) return;
+  if (shuttingDown || !sessionActivated || kickedOffline) return;
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -1465,12 +1830,13 @@ function connectReverseWs() {
     });
     if (wsHeartbeatTimer) clearInterval(wsHeartbeatTimer);
     wsHeartbeatTimer = setInterval(() => {
+      const healthy = Boolean(sessionActivated && msfOnline && !kickedOffline);
       sendWsJson({
         time: Math.floor(Date.now() / 1000),
         self_id: Number(selfUin) || 0,
         post_type: 'meta_event',
         meta_event_type: 'heartbeat',
-        status: { online: true, good: true },
+        status: { online: healthy, good: healthy },
         interval: 5000,
       });
     }, 5000);
@@ -1512,9 +1878,12 @@ async function activateSession(loginInfo = {}) {
   clearQuickLoginTimer();
   activatingSession = true;
   try {
-    let uin = safeStr(loginInfo.uin || loginInfo.mainAccount || lastQuickLoginAttemptUin || selfUin);
-    let uid = safeStr(loginInfo.uid || selfUid);
-    let nick = safeStr(loginInfo.nickName || loginInfo.nickname || selfNick);
+    const infoObj = (typeof loginInfo === 'string' || typeof loginInfo === 'number')
+      ? { uin: String(loginInfo) }
+      : (loginInfo || {});
+    let uin = safeStr(infoObj.uin || infoObj.mainAccount || lastQuickLoginAttemptUin || selfUin);
+    let uid = safeStr(infoObj.uid || selfUid);
+    let nick = safeStr(infoObj.nickName || infoObj.nickname || selfNick);
 
     if (!uid || !uin) {
       const list = await refreshLoginList();
@@ -1543,23 +1912,63 @@ async function activateSession(loginInfo = {}) {
 
     setState('session_init', `正在启动 QQ ${selfUin} 的消息会话内核...`);
 
-    const dependAdapter = pin({
+    const wrapSafeAdapter = (base) => pin(new Proxy(base, {
+      has: () => true,
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (typeof prop !== 'string' || prop === 'then') return undefined;
+        return () => {};
+      },
+    }));
+
+    const dependAdapter = wrapSafeAdapter({
       onSendOidbReq: () => {},
       onSendSSOReq: () => {},
       onReadFeedCntInfo: () => {},
       onMSFStatusChange: (status) => {
+        const code = Number(status);
         emitLog('info', `MSF status changed: ${status}`);
+        if (code === 1) {
+          msfOnline = true;
+          kickedOffline = false;
+          clearMsfRecoveryTimer();
+          if (sessionActivated && !shuttingDown) {
+            if (state !== 'online') {
+              lastError = '';
+              setState('online', `已上线 · QQ ${selfUin} (${selfNick})`);
+            }
+            if (!wsConnected) {
+              connectReverseWs();
+            }
+          }
+        } else if (code === 0 || code === 2) {
+          // macOS QQ 6.9.71 emits status=0 on MSF disconnect; QQNT 9.9.37 emits status=2.
+          if (sessionActivated && !kickedOffline && !shuttingDown) {
+            msfOnline = false;
+            setState('reconnecting', `腾讯 MSF 连接已断开，正在尝试自动重连 QQ ${selfUin}...`);
+            if (!msfRecoveryTimer) {
+              msfRecoveryTimer = setTimeout(() => {
+                msfRecoveryTimer = null;
+                if (!msfOnline && sessionActivated && !kickedOffline && !shuttingDown) {
+                  emitLog('warn', `MSF remained offline (status=${code}) for 25s; requesting daemon session recovery.`);
+                  ipcSend({ type: 'msf_reconnect_needed', uin: selfUin });
+                }
+              }, 25_000);
+              msfRecoveryTimer.unref?.();
+            }
+          }
+        }
       },
       onMSFSsoError: (code, msg) => {
         emitLog('warn', `MSF SSO error ${code}: ${msg}`);
       },
     });
-    const dispatchAdapter = pin({
+    const dispatchAdapter = wrapSafeAdapter({
       dispatchRequest: () => {},
       dispatchCall: () => {},
       dispatchCallWithJson: () => {},
     });
-    const sessionListener = pin({
+    const sessionListener = wrapSafeAdapter({
       onSessionInitComplete: (errCode) => {
         emitLog('info', `onSessionInitComplete errCode=${errCode}`);
         if (Number(errCode) !== 0) {
@@ -1655,6 +2064,24 @@ async function activateSession(loginInfo = {}) {
                         raw: rec,
                       });
                     }
+                    if (rec?.msgId && Array.isArray(rec?.elements)) {
+                      const pttUpdate = rec.elements.find((e) => Number(e?.elementType) === 4 && e.pttElement);
+                      if (pttUpdate?.pttElement) {
+                        const pttTxt = safeStr(pttUpdate.pttElement.text).trim();
+                        const tStatus = Number(pttUpdate.pttElement.translateStatus || 0);
+                        if (pttTxt || tStatus >= 2) {
+                          const key = safeStr(rec.msgId).trim();
+                          const waiters = pendingPttTranslations.get(key);
+                          if (waiters && waiters.length > 0) {
+                            pendingPttTranslations.delete(key);
+                            for (const w of waiters) {
+                              clearTimeout(w.timer);
+                              w.resolve(pttTxt);
+                            }
+                          }
+                        }
+                      }
+                    }
                     const isSelfUpdate = Number(rec?.sendType) === 1 || (selfUin && safeStr(rec?.senderUin) === selfUin);
                     const pending = findMatchingPendingSend(rec, { allowPeerFallback: isSelfUpdate });
                     if (pending) {
@@ -1725,6 +2152,11 @@ async function activateSession(loginInfo = {}) {
                   }
                 };
               }
+              if (prop === 'onKickedOffLine') {
+                return (info) => {
+                  handleKickedOffline(info, 'msgListener');
+                };
+              }
               return () => {};
             },
           }));
@@ -1735,9 +2167,12 @@ async function activateSession(loginInfo = {}) {
             get(_t, prop) {
               if (typeof prop !== 'string' || prop === 'then') return undefined;
               if (prop === 'onGroupListUpdate') {
-                return (_updateType, groupList) => {
-                  if (Array.isArray(groupList) && groupList.length > 0) {
-                    groups = normalizeGroups(groupList);
+                return (arg0, arg1) => {
+                  const list = Array.isArray(arg1)
+                    ? arg1
+                    : (Array.isArray(arg0) ? arg0 : (Array.isArray(arg0?.groupList) ? arg0.groupList : []));
+                  if (list.length > 0) {
+                    groups = normalizeGroups(list);
                     reportStatus();
                   }
                 };
@@ -1780,7 +2215,17 @@ async function activateSession(loginInfo = {}) {
           }
 
           sessionActivated = true;
+          msfOnline = true;
+          kickedOffline = false;
+          clearMsfRecoveryTimer();
           lastError = '';
+          lastSelfCheckAtMs = Date.now();
+          lastSelfCheckOk = true;
+          if (activeProbeTimer) clearInterval(activeProbeTimer);
+          activeProbeTimer = setInterval(() => {
+            void runActiveSessionSelfCheck();
+          }, 90_000);
+          activeProbeTimer.unref?.();
           setState('online', `已上线 · QQ ${selfUin} (${selfNick})`);
           void refreshLoginList();
           void refreshGroupList(true);
@@ -1796,6 +2241,9 @@ async function activateSession(loginInfo = {}) {
       onUserSecQualityChanged: () => {},
       onNTSessionCreate: () => {},
       onGProSessionCreate: () => {},
+      onKickedOffLine: (info) => {
+        handleKickedOffline(info, 'sessionListener');
+      },
     });
 
     const mobileMediaRoot = path.join(accountDir, 'mobile_media');
@@ -1808,7 +2256,24 @@ async function activateSession(loginInfo = {}) {
       fs.mkdirSync(d, { recursive: true });
     }
 
-    session = pin(wrapper.NodeIQQNTWrapperSession.create());
+    if (typeof wrapper.NodeIQQNTWrapperSession?.create === 'function') {
+      session = pin(wrapper.NodeIQQNTWrapperSession.create());
+    } else if (wrapper.NodeIQQNTStartupSessionWrapper) {
+      startupSession = pin(
+        typeof wrapper.NodeIQQNTStartupSessionWrapper.createWithModuleList === 'function'
+          ? wrapper.NodeIQQNTStartupSessionWrapper.createWithModuleList(['nt'])
+          : wrapper.NodeIQQNTStartupSessionWrapper.create()
+      );
+      const idMap = startupSession.getSessionIdList?.();
+      const ntSessionId = (idMap instanceof Map ? idMap.get('nt') : idMap?.nt) || 'nt_1';
+      session = pin(wrapper.NodeIQQNTWrapperSession.getNTWrapperSession(ntSessionId));
+    } else if (typeof wrapper.NodeIQQNTWrapperSession?.getNTWrapperSession === 'function') {
+      session = pin(wrapper.NodeIQQNTWrapperSession.getNTWrapperSession('nt_1'));
+    }
+    if (!session) {
+      throw new Error('Failed to create NodeIQQNTWrapperSession instance');
+    }
+
     session.init(
       {
         selfUin,
@@ -1826,9 +2291,9 @@ async function activateSession(loginInfo = {}) {
         },
         extDataPath: accountDir,
         clientVer: qqInfo.version || '6.9.71-34958',
-        a2: safeStr(loginInfo.a2 || ''),
-        d2: safeStr(loginInfo.d2 || ''),
-        d2Key: safeStr(loginInfo.d2Key || ''),
+        a2: safeStr(infoObj.a2 || ''),
+        d2: safeStr(infoObj.d2 || ''),
+        d2Key: safeStr(infoObj.d2Key || ''),
         machineId,
         platform: 4,
         deviceType: 2,
@@ -1869,7 +2334,11 @@ async function activateSession(loginInfo = {}) {
       dispatchAdapter,
       sessionListener
     );
-    session.startNT(0);
+    if (startupSession && typeof startupSession.start === 'function') {
+      startupSession.start();
+    } else if (typeof session.startNT === 'function') {
+      session.startNT(0);
+    }
   } catch (err) {
     lastError = String(err?.message || err);
     emitLog('error', `activateSession failed: ${lastError}`);
@@ -1882,6 +2351,11 @@ async function activateSession(loginInfo = {}) {
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearMsfRecoveryTimer();
+  if (activeProbeTimer) {
+    clearInterval(activeProbeTimer);
+    activeProbeTimer = null;
+  }
   persistMsgIdCounter(true);
   if (loginListPoll) clearInterval(loginListPoll);
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
@@ -1891,6 +2365,7 @@ async function shutdown() {
     ws = null;
   }
   wsConnected = false;
+  try { startupSession?.stop?.(); } catch {}
   try { session?.close?.(''); } catch {}
   try { session?.destroy?.(); } catch {}
   try { loginSvc?.destroy?.(); } catch {}
@@ -1935,6 +2410,33 @@ process.on('message', (msg) => {
     void shutdown();
   } else if (msg.cmd === 'status') {
     reportStatus();
+  } else if (msg.cmd === 'ping') {
+    ipcSend({
+      type: 'pong',
+      reqId: safeStr(msg.reqId),
+      tsMs: Date.now(),
+      state,
+      msfOnline,
+      wsConnected,
+    });
+  } else if (msg.cmd === 'update_ws') {
+    const nextUrl = safeStr(msg.reverseWsUrl).trim();
+    const changed = Boolean(nextUrl && nextUrl !== reverseWsUrl) || (msg.reverseWsToken !== undefined && safeStr(msg.reverseWsToken) !== reverseWsToken);
+    if (nextUrl) reverseWsUrl = nextUrl;
+    if (msg.reverseWsToken !== undefined) reverseWsToken = safeStr(msg.reverseWsToken);
+    if (sessionActivated && !kickedOffline && (changed || !wsConnected)) {
+      connectReverseWs();
+    }
+    reportStatus();
+  } else if (msg.cmd === 'reconnect_ws') {
+    if (sessionActivated && !kickedOffline) {
+      connectReverseWs();
+    }
+  } else if (msg.cmd === 'probe_session') {
+    const reqId = safeStr(msg.reqId);
+    void runActiveSessionSelfCheck().then((res) => {
+      ipcSend({ type: 'probe_result', reqId, ...res });
+    });
   }
 });
 
@@ -2063,8 +2565,13 @@ async function bootstrap() {
           emitLog('warn', `Login failed: ${errMsg}`);
           lastError = errMsg;
           setState('error', errMsg);
+        } else if (prop === 'onKickedOffLine') {
+          handleKickedOffline(args[0], 'loginListener');
         } else if (prop === 'onLogoutSucceed') {
+          clearMsfRecoveryTimer();
+          msfOnline = false;
           sessionActivated = false;
+          disconnectReverseWs();
           setState('logged_out', '账号已退出登录');
         }
       };

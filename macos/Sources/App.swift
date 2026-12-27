@@ -214,6 +214,14 @@ struct MainShellView: View {
                         }
                         .buttonStyle(GlassSecondaryButtonStyle())
 
+                        Button {
+                            Task { await client.runSelfCheckNow(autoHeal: true) }
+                        } label: {
+                            Label(client.isRunningSelfCheck ? "自检中..." : "一键自检", systemImage: "stethoscope")
+                        }
+                        .buttonStyle(GlassSecondaryButtonStyle())
+                        .disabled(client.isRunningSelfCheck)
+
                         Spacer()
 
                         Button {

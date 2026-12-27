@@ -305,6 +305,19 @@ export class AntigravityRuntimeAdapter {
       const expired = nowMs - activeEp.lastActiveMs > idleMs;
       const turnCapHit = activeEp.turnCount >= maxTurns;
       const coreChanged = activeEp.frozenCoreHash !== coreHash;
+      if (!expired && !turnCapHit && !coreChanged && !this.episodeLastSeq.has(activeEp.id)) {
+        const latestNonSelfSeq = [...recentMessages].reverse().find((m) => !m.isSelf)?.seq ?? latestSeq;
+        const priorMsgs = recentMessages.filter(
+          (m) =>
+            (m.isSelf && m.seq < latestNonSelfSeq) ||
+            (Number(m.tsMs) > 0 && Number(m.tsMs) <= activeEp.lastActiveMs + 1500 && m.seq < latestNonSelfSeq)
+        );
+        if (priorMsgs.length > 0) {
+          this.episodeLastSeq.set(activeEp.id, priorMsgs[priorMsgs.length - 1].seq);
+        } else if (recentMessages.length > 0) {
+          this.episodeLastSeq.set(activeEp.id, Math.max(0, recentMessages[0].seq - 1));
+        }
+      }
       const hasDeliveredSeq = this.episodeLastSeq.has(activeEp.id);
       if (!expired && !turnCapHit && !coreChanged && hasDeliveredSeq) {
         reuseEpisode = activeEp;
@@ -335,84 +348,102 @@ export class AntigravityRuntimeAdapter {
       });
 
       const turnIdx = reuseEpisode.turnCount + 1;
-      await this._sendMessage({
-        conversationId: reuseEpisode.conversationId,
-        prompt: delta.text,
-        model,
-      });
-      const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
-        timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
-        turnIndex: turnIdx,
-        onSubagentWait,
-        appDataDir,
-      });
+      let sentDeltaOk = false;
+      try {
+        await this._sendMessage({
+          conversationId: reuseEpisode.conversationId,
+          prompt: delta.text,
+          model,
+        });
+        sentDeltaOk = true;
+      } catch (err) {
+        const retiredConvId = reuseEpisode.conversationId;
+        this.logger(
+          `[WARN] Episode reuse send-message failed for ${retiredConvId} (${String(err?.message ?? err).slice(0, 180)}); archiving & rotating to fresh episode.`
+        );
+        this.memory.retireEpisode(reuseEpisode.id, { status: 'archived', nowMs });
+        this.episodeLastSeq.delete(reuseEpisode.id);
+        reuseEpisode = null;
+        await this.archiveConversation(retiredConvId).catch(() => {});
+      }
 
-      this.memory.bumpEpisodeTurn(reuseEpisode.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
-      this.episodeLastSeq.set(reuseEpisode.id, latestSeq);
+      if (sentDeltaOk && reuseEpisode) {
+        const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
+          timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
+          turnIndex: turnIdx,
+          onSubagentWait,
+          appDataDir,
+        });
 
-      const cachedPrefix = reuseEpisode.promptTokensEst + this.toolSchemaTokensEst;
-      const latencyMs = Date.now() - startMs;
-      const transcript = extractTurnTranscript(
-        reuseEpisode.conversationId,
-        turnIdx,
-        appDataDir ? { appDataDir } : {}
-      );
-      const effectivePromptTok = transcript.found && transcript.totals
-        ? transcript.totals.inputTokens
-        : delta.tokensEst;
-      const effectiveCacheTok = transcript.found && transcript.totals
-        ? transcript.totals.cacheReadTokens
-        : cachedPrefix;
+        this.memory.bumpEpisodeTurn(reuseEpisode.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
+        this.episodeLastSeq.set(reuseEpisode.id, latestSeq);
 
-      const traceId = this.memory.saveTurnTrace({
-        chatKey,
-        episodeId: reuseEpisode.id,
-        conversationId: reuseEpisode.conversationId,
-        kind: 'reply',
-        turnIndex: turnIdx,
-        reusedEpisode: true,
-        model: transcript.model || model,
-        triggerSummary,
-        promptSent: delta.text,
-        promptSections: parsePromptSections(delta.text),
-        thinking: transcript.thinkingSteps,
-        toolCalls: transcript.toolCalls,
-        sentMessages: transcript.sentMessages,
-        actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
-        actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
-        actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
-        estPromptTokens: delta.tokensEst,
-        estCachedTokens: cachedPrefix,
-        latencyMs,
-        tsMs: Date.now(),
-      });
+        const cachedPrefix = reuseEpisode.promptTokensEst + this.toolSchemaTokensEst;
+        const latencyMs = Date.now() - startMs;
+        const transcript = extractTurnTranscript(
+          reuseEpisode.conversationId,
+          turnIdx,
+          appDataDir ? { appDataDir } : {}
+        );
+        const effectivePromptTok = transcript.found && transcript.totals
+          ? transcript.totals.inputTokens
+          : delta.tokensEst;
+        const effectiveCacheTok = transcript.found && transcript.totals
+          ? transcript.totals.cacheReadTokens
+          : cachedPrefix;
 
-      this.memory.recordTelemetry({
-        chatKey,
-        kind: 'reply',
-        episodeId: reuseEpisode.id,
-        turnIndex: turnIdx,
-        model: transcript.model || model,
-        promptTokensEst: effectivePromptTok,
-        deltaTokensEst: delta.tokensEst,
-        cachedPrefixTokensEst: effectiveCacheTok,
-        toolSchemaTokensEst: this.toolSchemaTokensEst,
-        latencyMs,
-        tsMs: Date.now(),
-      });
+        const traceId = this.memory.saveTurnTrace({
+          chatKey,
+          episodeId: reuseEpisode.id,
+          conversationId: reuseEpisode.conversationId,
+          kind: 'reply',
+          turnIndex: turnIdx,
+          reusedEpisode: true,
+          model: transcript.model || model,
+          triggerSummary,
+          promptSent: delta.text,
+          promptSections: parsePromptSections(delta.text),
+          thinking: transcript.thinkingSteps,
+          toolCalls: transcript.toolCalls,
+          sentMessages: transcript.sentMessages,
+          actualInputTokens: transcript.found ? transcript.totals?.inputTokens : null,
+          actualCacheReadTokens: transcript.found ? transcript.totals?.cacheReadTokens : null,
+          actualOutputTokens: transcript.found ? transcript.totals?.outputTokens : null,
+          estPromptTokens: delta.tokensEst,
+          estCachedTokens: cachedPrefix,
+          latencyMs,
+          tsMs: Date.now(),
+        });
 
-      return {
-        ok: true,
-        traceId,
-        reusedEpisode: true,
-        episodeId: reuseEpisode.id,
-        conversationId: reuseEpisode.conversationId,
-        turnIndex: turnIdx,
-        deltaTokensEst: delta.tokensEst,
-        cachedPrefixTokensEst: effectiveCacheTok,
-        transcriptFound: transcript.found,
-        waitRes,
-      };
+        this.memory.recordTelemetry({
+          chatKey,
+          kind: 'reply',
+          episodeId: reuseEpisode.id,
+          turnIndex: turnIdx,
+          model: transcript.model || model,
+          promptTokensEst: effectivePromptTok,
+          deltaTokensEst: delta.tokensEst,
+          cachedPrefixTokensEst: effectiveCacheTok,
+          toolSchemaTokensEst: this.toolSchemaTokensEst,
+          latencyMs,
+          tsMs: Date.now(),
+        });
+
+        return {
+          ok: true,
+          traceId,
+          reusedEpisode: true,
+          episodeId: reuseEpisode.id,
+          conversationId: reuseEpisode.conversationId,
+          turnIndex: turnIdx,
+          deltaTokensEst: delta.tokensEst,
+          cachedPrefixTokensEst: effectiveCacheTok,
+          sentCount: transcript.sentMessages?.length || 0,
+          toolCallCount: transcript.toolCalls?.length || 0,
+          transcriptFound: transcript.found,
+          waitRes,
+        };
+      }
     }
 
     // Branch B: Fresh episode with frozen Tier-1 core memory & selective speaker cards
@@ -467,6 +498,16 @@ export class AntigravityRuntimeAdapter {
       4
     );
 
+    const ownerId = String(this.config.ownerQQ || '').trim();
+    const denyPrivate = this.config.deny?.private || [];
+    const denyUsers = this.config.deny?.users || [];
+    const allowedDmUsers = [
+      ...new Set([
+        ...(this.config.allow?.private || []),
+        ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
+      ]),
+    ].filter((u) => !denyUsers.includes(u));
+
     const frame = buildEpisodeFrame({
       chatKey,
       botSelfId,
@@ -478,7 +519,7 @@ export class AntigravityRuntimeAdapter {
       workingNotes,
       speakerCards,
       affinities,
-      allowedDmUsers: this.config.allow?.private || [],
+      allowedDmUsers,
       autoRecalls,
       slangMatches,
       recentMessages,
@@ -570,6 +611,8 @@ export class AntigravityRuntimeAdapter {
       turnIndex: 1,
       frameTokensEst: frame.tokensEst,
       usedProfile: created.usedProfile,
+      sentCount: transcript.sentMessages?.length || 0,
+      toolCallCount: transcript.toolCalls?.length || 0,
       transcriptFound: transcript.found,
       waitRes,
     };

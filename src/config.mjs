@@ -9,7 +9,7 @@ export const PROJECT_ROOT = path.resolve(__dirname, '..');
 export const DEFAULT_CONFIG = Object.freeze({
   ownerQQ: '',
   allow: { groups: [], private: [] },
-  deny: { groups: [], private: [] },
+  deny: { groups: [], private: [], users: [] },
   allowAllWhenEmpty: false,
   botNames: [],
   onebot: {
@@ -234,6 +234,12 @@ export function loadConfig(explicitPath = null) {
       .map((s) => s.trim())
       .filter(Boolean);
   }
+  if (process.env.QQ_BOT_DENY_USERS) {
+    merged.deny.users = process.env.QQ_BOT_DENY_USERS
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
   if (process.env.QQ_BOT_SNOWLUMA_HOME) {
     merged.snowluma.homeDir = process.env.QQ_BOT_SNOWLUMA_HOME;
     merged.onebot.snowlumaHomeDir = process.env.QQ_BOT_SNOWLUMA_HOME;
@@ -257,6 +263,7 @@ export function loadConfig(explicitPath = null) {
   merged.allow.private = (merged.allow?.private ?? []).map((x) => String(x).trim()).filter(Boolean);
   merged.deny.groups = (merged.deny?.groups ?? []).map((x) => String(x).trim()).filter(Boolean);
   merged.deny.private = (merged.deny?.private ?? []).map((x) => String(x).trim()).filter(Boolean);
+  merged.deny.users = (merged.deny?.users ?? []).map((x) => String(x).trim()).filter(Boolean);
   merged.botNames = (merged.botNames ?? []).map((x) => String(x).trim()).filter(Boolean);
 
   const baseDir = path.dirname(configPath);

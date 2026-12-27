@@ -2,6 +2,7 @@
 // Supports TXT, MD, CSV, JSON, HTML/code, XLSX/XLSM (Python stdlib zipfile+XML),
 // PDF (pypdf with macOS native PDFKit fallback), and DOCX/DOC/RTF (textutil/zipfile).
 
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,6 +10,20 @@ import path from 'node:path';
 import { truncateText } from './text-utils.mjs';
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
+
+export const GEMINI_NATIVE_AUDIO_EXTS = new Set([
+  '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac',
+]);
+
+export const ALL_SUPPORTED_AUDIO_EXTS = new Set([
+  ...GEMINI_NATIVE_AUDIO_EXTS,
+  '.amr', '.silk', '.slk', '.ptt', '.wma', '.caf', '.aiff', '.aif', '.webm', '.m4r',
+]);
+
+export function isAudioFileName(fileName = '') {
+  const ext = path.extname(String(fileName || '').trim()).toLowerCase();
+  return ALL_SUPPORTED_AUDIO_EXTS.has(ext);
+}
 
 const PLAIN_TEXT_EXTS = new Set([
   '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.yaml', '.yml',
@@ -517,4 +532,271 @@ export function extractFileContent(filePath, { fileName = '', maxChars = 12_000,
       error: `文件解析失败 (${displayName}): ${err?.message || err}`,
     };
   }
+}
+
+let cachedPysilkPythonBin = undefined;
+
+export function resolvePythonBinWithPysilk() {
+  if (cachedPysilkPythonBin !== undefined) return cachedPysilkPythonBin;
+  const candidates = [
+    resolvePythonBin(),
+    '/Library/Frameworks/Python.framework/Versions/Current/bin/python3',
+    '/Library/Frameworks/Python.framework/Versions/3.12/bin/python3',
+    '/opt/homebrew/bin/python3',
+    '/opt/anaconda3/bin/python3',
+    '/usr/local/bin/python3',
+    '/usr/bin/python3',
+    path.join(os.homedir(), '.pyenv', 'shims', 'python3'),
+    'python3',
+  ];
+  const seen = new Set();
+  const env = buildCleanSubprocessEnv();
+  for (const bin of candidates) {
+    if (!bin || seen.has(bin)) continue;
+    seen.add(bin);
+    if (bin !== 'python3' && !fs.existsSync(bin)) continue;
+    try {
+      execFileSync(bin, ['-c', 'import pysilk'], {
+        timeout: 3000,
+        stdio: 'ignore',
+        env,
+      });
+      cachedPysilkPythonBin = bin;
+      return bin;
+    } catch {}
+  }
+  cachedPysilkPythonBin = null;
+  return null;
+}
+
+const AUDIO_MIME_BY_EXT = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.flac': 'audio/flac',
+};
+
+function detectRawAudioFormat(head, filePath = '') {
+  if (Buffer.isBuffer(head) && head.length >= 10) {
+    const ascii12 = head.subarray(0, Math.min(12, head.length)).toString('latin1');
+    if (ascii12.startsWith('\x02#!SILK_V3') || ascii12.startsWith('#!SILK_V3')) {
+      return { kind: 'silk', ext: '.silk' };
+    }
+    if (ascii12.startsWith('#!AMR-WB\n') || ascii12.startsWith('#!AMR\n')) {
+      return { kind: 'amr', ext: '.amr' };
+    }
+    if (ascii12.startsWith('RIFF') && head.subarray(8, 12).toString('latin1') === 'WAVE') {
+      return { kind: 'native', ext: '.wav' };
+    }
+    if (ascii12.startsWith('OggS')) {
+      const low = String(filePath || '').toLowerCase();
+      return { kind: 'native', ext: low.endsWith('.opus') ? '.opus' : '.ogg' };
+    }
+    if (ascii12.startsWith('fLaC')) {
+      return { kind: 'native', ext: '.flac' };
+    }
+    if (ascii12.startsWith('ID3') || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0)) {
+      const low = String(filePath || '').toLowerCase();
+      return { kind: 'native', ext: low.endsWith('.aac') ? '.aac' : '.mp3' };
+    }
+    if (head.subarray(4, 8).toString('latin1') === 'ftyp') {
+      return { kind: 'native', ext: '.m4a' };
+    }
+  }
+  const ext = path.extname(String(filePath || '').trim()).toLowerCase();
+  if (GEMINI_NATIVE_AUDIO_EXTS.has(ext)) {
+    return { kind: 'native', ext };
+  }
+  if (ext === '.silk' || ext === '.slk' || ext === '.ptt') {
+    return { kind: 'silk', ext };
+  }
+  return { kind: 'transcode', ext: ext || '.bin' };
+}
+
+function estimateWavDurationSec(wavPath) {
+  try {
+    const fd = fs.openSync(wavPath, 'r');
+    const hdr = Buffer.alloc(64);
+    const readBytes = fs.readSync(fd, hdr, 0, 64, 0);
+    const totalSize = fs.fstatSync(fd).size;
+    fs.closeSync(fd);
+    if (readBytes >= 44 && hdr.subarray(0, 4).toString('ascii') === 'RIFF' && hdr.subarray(8, 12).toString('ascii') === 'WAVE') {
+      const byteRate = hdr.readUInt32LE(28);
+      if (byteRate > 0 && totalSize > 44) {
+        return Math.round(((totalSize - 44) / byteRate) * 10) / 10;
+      }
+    }
+  } catch {}
+  return 0;
+}
+
+const PY_SILK_DECODE_SCRIPT = [
+  'import os, sys, pysilk',
+  'src = os.environ["QQ_SILK_IN"]',
+  'dst = os.environ["QQ_WAV_OUT"]',
+  'wav_bytes = pysilk.decode_file(src, to_wav=True, sample_rate=24000)',
+  'with open(dst, "wb") as f:',
+  '    f.write(wav_bytes)',
+].join('\n');
+
+export function sweepStagedAudioDir(stageDir, { maxAgeMs = 45 * 60 * 1000, nowMs = Date.now() } = {}) {
+  try {
+    if (!stageDir || !fs.existsSync(stageDir)) return;
+    for (const entry of fs.readdirSync(stageDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^aud_[0-9a-f]{16,64}\./i.test(entry.name)) continue;
+      const full = path.join(stageDir, entry.name);
+      try {
+        const st = fs.statSync(full);
+        if (nowMs - st.mtimeMs > maxAgeMs) fs.unlinkSync(full);
+      } catch {}
+    }
+  } catch {}
+}
+
+/**
+ * Converts or stages a QQ voice bubble (Tencent SILK_V3 / AMR) or audio attachment
+ * (MP3/WAV/M4A/AAC/OGG/OPUS/FLAC/WMA/CAF/AIFF) into a strictly sandboxed capability path
+ * `aud_<32hex>.<ext>` ready for Antigravity's multimodal `read_file` audio hearing.
+ */
+export function stageAudioForInspection(
+  srcPath,
+  {
+    stageDir,
+    tokenHex = '',
+    originalName = '',
+    maxBytes = MAX_FILE_BYTES,
+  } = {}
+) {
+  if (!srcPath || !fs.existsSync(srcPath)) {
+    return { ok: false, error: 'Audio source file not found on disk' };
+  }
+  const stat = fs.statSync(srcPath);
+  if (!stat.isFile() || stat.size <= 0) {
+    return { ok: false, error: 'Audio source file is empty' };
+  }
+  if (stat.size > maxBytes) {
+    return { ok: false, error: `Audio file exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit` };
+  }
+  if (!stageDir) {
+    return { ok: false, error: 'stageDir is required' };
+  }
+
+  fs.mkdirSync(stageDir, { recursive: true });
+  sweepStagedAudioDir(stageDir);
+
+  const hex = /^[0-9a-f]{24,64}$/i.test(String(tokenHex || ''))
+    ? String(tokenHex).toLowerCase()
+    : crypto.randomBytes(16).toString('hex');
+
+  const head = Buffer.alloc(16);
+  const fd = fs.openSync(srcPath, 'r');
+  try { fs.readSync(fd, head, 0, 16, 0); } finally { fs.closeSync(fd); }
+
+  const fmt = detectRawAudioFormat(head, originalName || srcPath);
+  const cleanEnv = buildCleanSubprocessEnv();
+
+  // 1. Already Gemini-native audio (.mp3, .wav, .m4a, .aac, .ogg, .opus, .flac) -> 0-loss direct copy
+  if (fmt.kind === 'native' && GEMINI_NATIVE_AUDIO_EXTS.has(fmt.ext)) {
+    const outPath = path.join(stageDir, `aud_${hex}${fmt.ext}`);
+    fs.copyFileSync(srcPath, outPath);
+    const durationSec = fmt.ext === '.wav' ? estimateWavDurationSec(outPath) : 0;
+    return {
+      ok: true,
+      stagedPath: outPath,
+      ext: fmt.ext,
+      mimeType: AUDIO_MIME_BY_EXT[fmt.ext] || 'audio/mpeg',
+      bytes: stat.size,
+      durationSec,
+      transcoded: false,
+      sourceFormat: fmt.ext.slice(1),
+    };
+  }
+
+  const outWav = path.join(stageDir, `aud_${hex}.wav`);
+
+  // 2. Tencent QQ Voice Bubble SILK_V3 -> 24kHz 16-bit mono WAV via Python pysilk
+  if (fmt.kind === 'silk') {
+    const pyBin = resolvePythonBinWithPysilk();
+    if (pyBin) {
+      try {
+        execFileSync(pyBin, ['-c', PY_SILK_DECODE_SCRIPT], {
+          timeout: 10_000,
+          stdio: 'ignore',
+          env: {
+            ...cleanEnv,
+            QQ_SILK_IN: srcPath,
+            QQ_WAV_OUT: outWav,
+          },
+        });
+        if (fs.existsSync(outWav)) {
+          const outStat = fs.statSync(outWav);
+          if (outStat.size > 44) {
+            return {
+              ok: true,
+              stagedPath: outWav,
+              ext: '.wav',
+              mimeType: 'audio/wav',
+              bytes: outStat.size,
+              durationSec: estimateWavDurationSec(outWav),
+              transcoded: true,
+              sourceFormat: 'silk_v3',
+            };
+          }
+        }
+      } catch {}
+    }
+    return {
+      ok: false,
+      sourceFormat: 'silk_v3',
+      error: 'SILK_V3 voice decoder (pysilk-mod) is not available for waveform conversion',
+    };
+  }
+
+  // 3. AMR-NB / AMR-WB / WMA / CAF / AIFF / WEBM -> 24kHz 16-bit mono WAV via FFmpeg (or macOS afconvert)
+  try {
+    execFileSync(
+      'ffmpeg',
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', srcPath, '-vn', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', outWav],
+      {
+        timeout: 15_000,
+        stdio: 'ignore',
+        env: cleanEnv,
+      }
+    );
+  } catch {
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/afconvert')) {
+      try {
+        execFileSync('/usr/bin/afconvert', ['-f', 'WAVE', '-d', 'LEI16@24000', srcPath, outWav], {
+          timeout: 12_000,
+          stdio: 'ignore',
+          env: cleanEnv,
+        });
+      } catch {}
+    }
+  }
+
+  if (fs.existsSync(outWav)) {
+    const outStat = fs.statSync(outWav);
+    if (outStat.size > 44) {
+      return {
+        ok: true,
+        stagedPath: outWav,
+        ext: '.wav',
+        mimeType: 'audio/wav',
+        bytes: outStat.size,
+        durationSec: estimateWavDurationSec(outWav),
+        transcoded: true,
+        sourceFormat: fmt.ext.replace(/^\./, '') || 'audio',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    sourceFormat: fmt.ext.replace(/^\./, '') || 'unknown',
+    error: `Unable to transcode ${fmt.ext || 'audio'} into WAV for inspection`,
+  };
 }

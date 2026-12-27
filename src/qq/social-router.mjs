@@ -3,7 +3,7 @@
 // with instant local debouncing, unfinished-utterance detection, active thread windows,
 // whitelist enforcement, and rate limiting.
 
-import { isChatAllowed } from './onebot-http.mjs';
+import { isChatAllowed, isUserDenied } from './onebot-http.mjs';
 import { looksLikeUnfinished } from './text-utils.mjs';
 
 const DIRECT_QUESTION_RE = /[？?]$|(?:怎么看|觉得呢|知不知道|是不是|对不对|真的假的|怎么回事|为啥|为什么)/;
@@ -140,6 +140,9 @@ export class SocialRouter {
     if (evt.isSelf) {
       return { shouldWake: false, reason: 'self_message', priority: 0 };
     }
+    if (isUserDenied(this.config, evt.userId)) {
+      return { shouldWake: false, reason: 'blacklisted_user', priority: 0 };
+    }
 
     const nowMs = this.now();
     if (this.globalMuteUntilMs > nowMs) {
@@ -268,6 +271,9 @@ export class SocialRouter {
    * Buffers bursts and debounces unfinished thoughts before waking the agent ONCE.
    */
   handleIncomingMessage(evt) {
+    if (!evt.isSelf && isUserDenied(this.config, evt.userId)) {
+      return { accepted: false, reason: 'blacklisted_user' };
+    }
     const st = this._getState(evt.chatKey);
     const nowMs = this.now();
     if (!evt.isSelf && isChatAllowed(this.config, evt.chatKey)) {
