@@ -183,11 +183,27 @@ export function buildDeltaPrompt({
   chatKey,
   deltaMessages = [],
   autoRecalls = [],
+  speakerCards = [],
+  affinities = [],
   triggerSummary = '',
   nowMs = Date.now(),
 }) {
   const sections = [];
   sections.push(`[DELTA chat=${chatKey} now=${formatLocalClock(nowMs, nowMs)}]`);
+  if (Array.isArray(speakerCards) && speakerCards.length > 0) {
+    sections.push(
+      `SpeakerCards:\n` +
+        speakerCards.map((c) => `- ${c.displayName || c.userId}(u${c.userId}): ${c.cardText}`).join('\n')
+    );
+  }
+  if (Array.isArray(affinities) && affinities.length > 0) {
+    sections.push(
+      `Affinities:\n` +
+        affinities
+          .map((a) => `- ${a.displayName || a.userId}(u${a.userId}): ${a.score}/100(${a.stage}${a.relationLabel ? '·' + a.relationLabel : ''}) 情绪:${a.mood}`)
+          .join('\n')
+    );
+  }
   if (autoRecalls.length > 0) {
     sections.push(
       `Recalled:\n` +

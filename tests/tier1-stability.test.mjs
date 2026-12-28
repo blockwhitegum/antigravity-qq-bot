@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { deepMerge, DEFAULT_CONFIG } from '../src/config.mjs';
-import { CognitiveMemoryEngine } from '../src/memory/engine.mjs';
+import { CognitiveMemoryEngine, normalizeSpeakerId } from '../src/memory/engine.mjs';
 import { isChatAllowed, isUserDenied } from '../src/qq/onebot-http.mjs';
 import { SocialRouter } from '../src/qq/social-router.mjs';
 import { AntigravityRuntimeAdapter } from '../src/runtime/antigravity-adapter.mjs';
@@ -390,5 +390,271 @@ test('ControlApi /healthz, strict header-only /api/shutdown, placeholder chatKey
   } finally {
     await gw.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-speaker alternating turns reuse Episode across window eviction and inject new speaker cards via DELTA', async () => {
+  const tmpDir = makeTmpDir('qq-ep-alt-');
+  const mem = new CognitiveMemoryEngine(path.join(tmpDir, 'memory.db'));
+  try {
+    const chat = 'group:200000001';
+    const baseNow = Date.now();
+    mem.setCoreBlock(chat, 'group_core', '轻松聊天群。', { nowMs: baseNow });
+    mem.upsertMemberCard(chat, '100000001', { displayName: 'Alice', cardText: '喜欢咖啡和猫', nowMs: baseNow });
+    mem.upsertMemberCard(chat, '100000002', { displayName: 'Bob', cardText: '喜欢火锅和游戏', nowMs: baseNow });
+    mem.upsertMemberCard(chat, '100000003', { displayName: 'Carol', cardText: '喜欢爬山和摄影', nowMs: baseNow });
+
+    // Order-invariant core hash
+    assert.equal(
+      mem.getCoreSnapshotHash(chat, ['100000001', '100000002']),
+      mem.getCoreSnapshotHash(chat, ['100000002', '100000001'])
+    );
+
+    const cfg = makeTestConfig(tmpDir, {
+      runtime: {
+        model: 'gemini-helium-low',
+        responderProfile: 'qq-responder',
+        fallbackWithoutProfile: true,
+        archiveRetiredEpisodes: false,
+        maxEpisodeTurns: 6,
+        episodeIdleMs: 270_000,
+      },
+      memory: { workingWindowMessages: 14 },
+    });
+
+    let newConvCount = 0;
+    const sentPrompts = [];
+    const execImpl = async (_bin, args) => {
+      if (args[0] === 'new-conversation') {
+        newConvCount += 1;
+        sentPrompts.push({ kind: 'new', prompt: args[args.length - 1] });
+        return {
+          stdout: JSON.stringify({ conversationId: `11111111-2222-4333-8444-55555555560${newConvCount}` }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'send-message') {
+        sentPrompts.push({ kind: 'delta', prompt: args[args.length - 1] });
+        return { stdout: '{}', stderr: '' };
+      }
+      if (args[0] === 'get-conversation-metadata') {
+        return { stdout: JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    const adapter = new AntigravityRuntimeAdapter({
+      config: cfg,
+      memoryEngine: mem,
+      execImpl,
+      pollMs: 5,
+      initialGraceMs: 0,
+    });
+
+    let seqTs = baseNow;
+    const addMsg = (userId, senderName, content, isSelf = false) => {
+      seqTs += 1000;
+      mem.ingestMessage({
+        chatKey: chat,
+        msgId: `m_${seqTs}`,
+        userId,
+        senderName,
+        isSelf,
+        content,
+        tsMs: seqTs,
+      });
+    };
+    const botBurst = (turnLabel) => {
+      for (let i = 1; i <= 6; i += 1) {
+        addMsg('self', 'ME', `回复${turnLabel}-${i}`, true);
+      }
+    };
+    const runTurn = (trigger, persona = '你是一个群聊小助手。') =>
+      adapter.runChatTurn({
+        chatKey: chat,
+        botSelfId: '300000000',
+        personaText: persona,
+        recentMessages: mem.getRecentMessages(chat, { limit: 14 }),
+        triggerSummary: trigger,
+        nowMs: seqTs + 500,
+      });
+
+    // Turn 1: Alice speaks (Bob also active earlier via member_cards touch)
+    addMsg('100000002', 'Bob', '我先打个招呼');
+    addMsg('100000001', 'Alice', '今天喝了冰美式');
+    const t1 = await runTurn('t1');
+    assert.equal(t1.reusedEpisode, false);
+    assert.equal(t1.turnIndex, 1);
+    assert.match(sentPrompts[0].prompt, /Alice\(u100000001\): 喜欢咖啡和猫/);
+    assert.match(sentPrompts[0].prompt, /Bob\(u100000002\): 喜欢火锅和游戏/);
+    botBurst('t1');
+
+    // Turn 2: Bob replies
+    addMsg('100000002', 'Bob', '晚上吃火锅吗');
+    const t2 = await runTurn('t2');
+    assert.equal(t2.reusedEpisode, true);
+    assert.equal(t2.turnIndex, 2);
+    assert.equal(t2.episodeId, t1.episodeId);
+    botBurst('t2');
+
+    // Turn 3: Alice replies
+    addMsg('100000001', 'Alice', '好呀我也想吃');
+    const t3 = await runTurn('t3');
+    assert.equal(t3.reusedEpisode, true);
+    assert.equal(t3.turnIndex, 3);
+    assert.equal(t3.episodeId, t1.episodeId);
+    botBurst('t3');
+
+    // Turn 4: Alice speaks again; Bob's older messages have scrolled completely out of 14-msg window
+    addMsg('100000001', 'Alice', '叫个辣锅吧');
+    const win4 = mem.getRecentMessages(chat, { limit: 14 });
+    assert.equal(win4.some((m) => m.userId === '100000002'), false, 'Bob must be evicted from 14-message window on Turn 4');
+    const t4 = await runTurn('t4');
+    assert.equal(t4.reusedEpisode, true);
+    assert.equal(t4.turnIndex, 4);
+    assert.equal(t4.episodeId, t1.episodeId);
+    botBurst('t4');
+
+    // Turn 5: Bob returns after window eviction — must still reuse Episode and NOT re-send Bob's card
+    addMsg('100000002', 'Bob', '微辣就行');
+    const t5 = await runTurn('t5');
+    assert.equal(t5.reusedEpisode, true);
+    assert.equal(t5.turnIndex, 5);
+    assert.equal(t5.episodeId, t1.episodeId);
+    assert.doesNotMatch(sentPrompts[sentPrompts.length - 1].prompt, /SpeakerCards:/);
+    botBurst('t5');
+
+    // Turn 6: Brand-new Speaker Carol joins — must reuse Episode and inject Carol's card via [DELTA]
+    addMsg('100000003', 'Carol', '带上我呀');
+    const t6 = await runTurn('t6');
+    assert.equal(t6.reusedEpisode, true);
+    assert.equal(t6.turnIndex, 6);
+    assert.equal(t6.episodeId, t1.episodeId);
+    assert.equal(t6.conversationId, t1.conversationId);
+    assert.equal(newConvCount, 1);
+    assert.match(sentPrompts[sentPrompts.length - 1].prompt, /SpeakerCards:\n- Carol\(u100000003\): 喜欢爬山和摄影/);
+
+    // Modifying group_core rotates cleanly to a new Episode
+    mem.setCoreBlock(chat, 'group_core', '轻松聊天群（周五固定约饭）。', { nowMs: seqTs + 2000 });
+    addMsg('100000001', 'Alice', '出发吧');
+    const t7 = await runTurn('t7');
+    assert.equal(t7.reusedEpisode, false);
+    assert.notEqual(t7.episodeId, t1.episodeId);
+    assert.equal(newConvCount, 2);
+
+    // Modifying personaText also rotates cleanly to a new Episode
+    addMsg('100000002', 'Bob', '马上到');
+    const t8 = await runTurn('t8', '你是一个更活泼的群聊小助手。');
+    assert.equal(t8.reusedEpisode, false);
+    assert.notEqual(t8.episodeId, t7.episodeId);
+    assert.equal(newConvCount, 3);
+  } finally {
+    mem.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeSpeakerId repairs legacy u<qq> and undefined rows in member_cards', () => {
+  assert.equal(normalizeSpeakerId('u100000001'), '100000001');
+  assert.equal(normalizeSpeakerId('user:100000002'), '100000002');
+  assert.equal(normalizeSpeakerId('undefined'), '');
+  assert.equal(normalizeSpeakerId('0'), '');
+
+  const tmpDir = makeTmpDir('qq-member-repair-');
+  const dbPath = path.join(tmpDir, 'memory.db');
+  const chat = 'group:200000001';
+  let mem = new CognitiveMemoryEngine(dbPath);
+  try {
+    const older = Date.now() - 10_000;
+    const newer = Date.now();
+    // Seed canonical older row, legacy u-prefixed newer row, and bogus 'undefined' row
+    mem.db
+      .prepare(
+        `INSERT INTO member_cards (chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, 240, ?, ?, ?)`
+      )
+      .run(chat, '100000001', 'Alice', JSON.stringify(['Alice']), '旧卡片', 12, older, older);
+    mem.db
+      .prepare(
+        `INSERT INTO member_cards (chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, 240, ?, ?, ?)`
+      )
+      .run(chat, 'u100000001', 'AliceNew', JSON.stringify(['AliceNew']), '新卡片内容', 0, newer, newer);
+    mem.db
+      .prepare(
+        `INSERT INTO member_cards (chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, 240, ?, ?, ?)`
+      )
+      .run(chat, 'undefined', '', '[]', '垃圾卡片', 0, newer, newer);
+    mem.close();
+
+    // Reopen triggers _repairLegacyMemberCards()
+    mem = new CognitiveMemoryEngine(dbPath);
+    const rows = mem.db.prepare(`SELECT user_id, card_text, msg_count FROM member_cards WHERE chat_key = ?`).all(chat);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].user_id, '100000001');
+    assert.equal(rows[0].card_text, '新卡片内容');
+    assert.equal(Number(rows[0].msg_count), 12);
+
+    // Canonicalization on upsertMemberCard
+    const res = mem.upsertMemberCard(chat, 'user:100000002', { displayName: 'Bob', cardText: '测试卡片' });
+    assert.equal(res.ok, true);
+    assert.equal(res.userId, '100000002');
+    const bad = mem.upsertMemberCard(chat, 'undefined', { displayName: 'Bad', cardText: 'x' });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.code, 'INVALID_USER_ID');
+  } finally {
+    mem.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('listChatsNeedingConsolidation respects activeQuietMs and forceMaxPending guardrails', () => {
+  const mem = new CognitiveMemoryEngine(':memory:');
+  try {
+    const chat = 'group:200000001';
+    const t0 = 1_700_000_000_000;
+    for (let i = 1; i <= 20; i += 1) {
+      mem.ingestMessage({
+        chatKey: chat,
+        msgId: `c_${i}`,
+        userId: i % 2 === 0 ? '100000001' : '100000002',
+        senderName: i % 2 === 0 ? 'Alice' : 'Bob',
+        content: `消息 ${i}`,
+        tsMs: t0 + i * 1000,
+      });
+    }
+    const latestTs = t0 + 20 * 1000;
+
+    // 20 pending messages but only 15s idle (< 90s activeQuietMs) -> do NOT trigger mid-conversation
+    assert.equal(
+      mem.listChatsNeedingConsolidation({ minNewMessages: 16, activeQuietMs: 90_000, forceMaxPending: 80, nowMs: latestTs + 15_000 }).length,
+      0
+    );
+
+    // 95s idle (>= 90s activeQuietMs) -> trigger!
+    assert.equal(
+      mem.listChatsNeedingConsolidation({ minNewMessages: 16, activeQuietMs: 90_000, forceMaxPending: 80, nowMs: latestTs + 95_000 }).length,
+      1
+    );
+
+    // 80 pending messages -> forceMaxPending triggers even when only 5s idle
+    for (let i = 21; i <= 80; i += 1) {
+      mem.ingestMessage({
+        chatKey: chat,
+        msgId: `c_${i}`,
+        userId: '100000001',
+        senderName: 'Alice',
+        content: `刷屏 ${i}`,
+        tsMs: t0 + i * 1000,
+      });
+    }
+    const latest80 = t0 + 80 * 1000;
+    assert.equal(
+      mem.listChatsNeedingConsolidation({ minNewMessages: 16, activeQuietMs: 90_000, forceMaxPending: 80, nowMs: latest80 + 5_000 }).length,
+      1
+    );
+  } finally {
+    mem.close();
   }
 });

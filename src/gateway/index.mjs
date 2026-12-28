@@ -1041,6 +1041,8 @@ export class QqBotGateway {
       : this.memory
           .listChatsNeedingConsolidation({
             minNewMessages: Number(consCfg.minNewMessages) || 16,
+            activeQuietMs: consCfg.activeQuietMs ?? 90_000,
+            forceMaxPending: consCfg.forceMaxPending ?? 80,
             idleTriggerMs: Number(consCfg.idleTriggerMs) || 480_000,
           })
           .filter((t) => isChatAllowed(this.config, t.chatKey));
@@ -1049,6 +1051,13 @@ export class QqBotGateway {
     for (const target of targets) {
       const ck = target.chatKey;
       if (this.consolidatingChats.has(ck)) continue;
+      if (
+        !force &&
+        !explicitChatKey &&
+        (this.router?.inFlightChats?.has?.(ck) || (this.router?.chatStates?.get?.(ck)?.pendingBuffer?.length || 0) > 0)
+      ) {
+        continue;
+      }
       this.consolidatingChats.add(ck);
       try {
         const batch = this.memory.getUnconsolidatedMessages(ck, Number(consCfg.maxBatchMessages) || 40);

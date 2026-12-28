@@ -101,7 +101,7 @@ export const DEFAULT_CONFIG = Object.freeze({
       keywords: [],
     },
     rateLimit: {
-      maxWakesPerHour: 60,
+      maxWakesPerHour: 240,
       maxSendsPerMinute: 32,
       maxSendsPerHour: 480,
       minWakeIntervalMs: 2000,
@@ -123,6 +123,8 @@ export const DEFAULT_CONFIG = Object.freeze({
       enabled: true,
       useLlm: true,
       minNewMessages: 16,
+      activeQuietMs: 90_000,
+      forceMaxPending: 80,
       idleTriggerMs: 8 * 60 * 1000,
       maxBatchMessages: 40,
       checkIntervalMs: 60_000,

@@ -339,7 +339,7 @@ export class SocialRouter {
 
   _canWakeNow(chatKey, nowMs, { isExplicitDirect = false } = {}) {
     const rl = this.config.social?.rateLimit ?? {};
-    const maxHr = Number(rl.maxWakesPerHour) || 60;
+    const maxHr = Number(rl.maxWakesPerHour) || 240;
     const effectiveMaxHr = isExplicitDirect ? Math.max(maxHr + 10, Math.ceil(maxHr * 1.5)) : maxHr;
     const minInterval = Number(rl.minWakeIntervalMs) || 2500;
     const st = this._getState(chatKey);

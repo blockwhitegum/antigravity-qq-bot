@@ -72,11 +72,85 @@ function makeId(prefix = 'mem') {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
+export function normalizeSpeakerId(raw) {
+  if (raw === null || raw === undefined) return '';
+  const s = String(raw).trim().replace(/^(?:user:|u)(?=\d+$)/i, '');
+  if (!s || s === '0' || s === 'self' || s === 'undefined' || s === 'null' || s === 'NaN') return '';
+  return s;
+}
+
 export class CognitiveMemoryEngine {
   constructor(dbPath, { budgets = {} } = {}) {
     this.dbPath = dbPath;
     this.db = openMemoryDatabase(dbPath);
     this.budgets = { ...DEFAULT_BUDGETS, ...budgets };
+    this._repairLegacyMemberCards();
+  }
+
+  _repairLegacyMemberCards() {
+    this.db
+      .prepare(`DELETE FROM member_cards WHERE user_id IN ('', '0', 'self', 'undefined', 'null', 'NaN')`)
+      .run();
+
+    const legacyRows = this.db
+      .prepare(
+        `SELECT chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms
+         FROM member_cards
+         WHERE user_id GLOB 'u[0-9]*' OR user_id LIKE 'user:%'`
+      )
+      .all();
+
+    for (const r of legacyRows) {
+      const uid = normalizeSpeakerId(r.user_id);
+      if (!uid) {
+        this.db.prepare(`DELETE FROM member_cards WHERE chat_key = ? AND user_id = ?`).run(r.chat_key, r.user_id);
+        continue;
+      }
+      if (uid === r.user_id) continue;
+
+      const canon = this.db
+        .prepare(
+          `SELECT chat_key, user_id, display_name, aliases_json, card_text, max_chars, msg_count, last_seen_ms, updated_ms
+           FROM member_cards
+           WHERE chat_key = ? AND user_id = ?`
+        )
+        .get(r.chat_key, uid);
+
+      if (canon) {
+        const legacyCard = String(r.card_text || '').trim();
+        const canonCard = String(canon.card_text || '').trim();
+        const mergedCard =
+          legacyCard && (!canonCard || Number(r.updated_ms) >= Number(canon.updated_ms))
+            ? legacyCard
+            : canonCard;
+
+        let canonAliases = [];
+        let legacyAliases = [];
+        try { canonAliases = JSON.parse(canon.aliases_json || '[]'); } catch {}
+        try { legacyAliases = JSON.parse(r.aliases_json || '[]'); } catch {}
+        const mergedAliases = [...new Set([...canonAliases, ...legacyAliases].filter(Boolean))].slice(0, 6);
+
+        const displayName = canon.display_name || r.display_name || '';
+        const maxChars = Math.max(Number(canon.max_chars) || 0, Number(r.max_chars) || 0) || this.budgets.speakerCardChars;
+        const msgCount = Number(canon.msg_count) + Number(r.msg_count);
+        const lastSeenMs = Math.max(Number(canon.last_seen_ms) || 0, Number(r.last_seen_ms) || 0);
+        const updatedMs = Math.max(Number(canon.updated_ms) || 0, Number(r.updated_ms) || 0);
+
+        this.db
+          .prepare(
+            `UPDATE member_cards
+             SET display_name = ?, aliases_json = ?, card_text = ?, max_chars = ?,
+                 msg_count = ?, last_seen_ms = ?, updated_ms = ?
+             WHERE chat_key = ? AND user_id = ?`
+          )
+          .run(displayName, JSON.stringify(mergedAliases), mergedCard, maxChars, msgCount, lastSeenMs, updatedMs, r.chat_key, uid);
+        this.db.prepare(`DELETE FROM member_cards WHERE chat_key = ? AND user_id = ?`).run(r.chat_key, r.user_id);
+      } else {
+        this.db
+          .prepare(`UPDATE member_cards SET user_id = ? WHERE chat_key = ? AND user_id = ?`)
+          .run(uid, r.chat_key, r.user_id);
+      }
+    }
   }
 
   close() {
@@ -97,7 +171,8 @@ export class CognitiveMemoryEngine {
     tsMs = Date.now(),
   }) {
     const key = String(chatKey);
-    const uid = String(userId);
+    const normalizedUid = isSelf ? '' : normalizeSpeakerId(userId);
+    const uid = isSelf ? String(userId) : (normalizedUid || String(userId || ''));
     const name = String(senderName || '').trim();
     const text = String(content ?? '');
     const msgIdStr = msgId != null && String(msgId) !== '' ? String(msgId) : null;
@@ -138,9 +213,9 @@ export class CognitiveMemoryEngine {
       .run(seq, key, uid, indexTextForFts(name) || name, ftsTokens);
 
     // Update speaker presence & aliases without spending any tokens
-    if (!isSelf && uid && uid !== '0') {
-      this._touchMember(key, uid, name, now);
-      this.touchAffinityInteraction(uid, name, now);
+    if (!isSelf && normalizedUid) {
+      this._touchMember(key, normalizedUid, name, now);
+      this.touchAffinityInteraction(normalizedUid, name, now);
     }
 
     return { seq, deduplicated: false };
@@ -350,7 +425,13 @@ export class CognitiveMemoryEngine {
       .run(key, seq, nowMs);
   }
 
-  listChatsNeedingConsolidation({ minNewMessages = 16, idleTriggerMs = 480_000, nowMs = Date.now() } = {}) {
+  listChatsNeedingConsolidation({
+    minNewMessages = 16,
+    idleTriggerMs = 480_000,
+    activeQuietMs = 90_000,
+    forceMaxPending = 80,
+    nowMs = Date.now(),
+  } = {}) {
     const rows = this.db
       .prepare(
         `SELECT chat_key, COUNT(*) AS pending_count, MAX(ts_ms) AS latest_ts
@@ -360,11 +441,19 @@ export class CognitiveMemoryEngine {
       )
       .all();
 
+    const minNew = Number(minNewMessages) || 16;
+    const quietMs = Number.isFinite(Number(activeQuietMs)) ? Math.max(0, Number(activeQuietMs)) : 90_000;
+    const maxBacklog = Math.max(minNew, Number(forceMaxPending) || 80);
+
     return rows
       .filter((r) => {
         const pending = Number(r.pending_count);
         const idleMs = nowMs - Number(r.latest_ts);
-        return pending >= minNewMessages || (pending >= 4 && idleMs >= idleTriggerMs);
+        return (
+          pending >= maxBacklog ||
+          (pending >= minNew && idleMs >= quietMs) ||
+          (pending >= 4 && idleMs >= idleTriggerMs)
+        );
       })
       .map((r) => ({
         chatKey: r.chat_key,
@@ -496,7 +585,10 @@ export class CognitiveMemoryEngine {
 
   upsertMemberCard(chatKey, userId, { displayName = null, cardText = '', forceTrim = false, nowMs = Date.now() } = {}) {
     const key = String(chatKey);
-    const uid = String(userId);
+    const uid = normalizeSpeakerId(userId);
+    if (!uid) {
+      return { ok: false, code: 'INVALID_USER_ID', error: 'Valid user_id is required' };
+    }
     const maxChars = this.budgets.speakerCardChars;
     let clean = String(cardText ?? '').replace(/\s+/g, ' ').trim();
 
@@ -562,7 +654,7 @@ export class CognitiveMemoryEngine {
    * in the current working window, packed strictly within `speakerCardsTotalChars`.
    */
   getActiveSpeakerCards(chatKey, userIds = [], totalBudget = this.budgets.speakerCardsTotalChars) {
-    const unique = [...new Set(userIds.map(String).filter((u) => u && u !== '0'))];
+    const unique = [...new Set((userIds || []).map(normalizeSpeakerId).filter(Boolean))];
     if (unique.length === 0) return [];
     const placeholders = unique.map(() => '?').join(', ');
     const rows = this.db
@@ -587,7 +679,22 @@ export class CognitiveMemoryEngine {
         msgCount: Number(r.msg_count),
       });
     }
+    out.sort((a, b) => String(a.userId).localeCompare(String(b.userId)));
     return out;
+  }
+
+  getRecentParticipantIds(chatKey, { windowMs = 30 * 60_000, limit = 8, nowMs = Date.now() } = {}) {
+    const cutoff = Math.max(0, Number(nowMs) - Math.max(60_000, Number(windowMs) || 30 * 60_000));
+    const rows = this.db
+      .prepare(
+        `SELECT user_id
+         FROM member_cards
+         WHERE chat_key = ? AND msg_count > 0 AND last_seen_ms >= ?
+         ORDER BY last_seen_ms DESC
+         LIMIT ?`
+      )
+      .all(String(chatKey), cutoff, clamp(limit, 1, 30));
+    return rows.map((r) => normalizeSpeakerId(r.user_id)).filter(Boolean);
   }
 
   listMemberCards(chatKey, limit = 50) {
@@ -611,14 +718,24 @@ export class CognitiveMemoryEngine {
       }));
   }
 
-  getCoreSnapshotHash(chatKey, activeSpeakerIds = []) {
+  getCoreSnapshotHash(chatKey, activeSpeakerIds = [], { includeSpeakerCards = true } = {}) {
     const g = this.getCoreBlock(chatKey, 'group_core');
     const w = this.getCoreBlock(chatKey, 'working_notes');
+    if (includeSpeakerCards === false) {
+      const payload = JSON.stringify({
+        g: g.content,
+        w: w.content,
+      });
+      return crypto.createHash('sha1').update(payload).digest('hex').slice(0, 16);
+    }
     const cards = this.getActiveSpeakerCards(chatKey, activeSpeakerIds);
     const payload = JSON.stringify({
       g: g.content,
       w: w.content,
-      c: cards.map((c) => `${c.userId}:${c.cardText}`),
+      c: cards
+        .slice()
+        .sort((a, b) => String(a.userId).localeCompare(String(b.userId)))
+        .map((c) => `${c.userId}:${c.cardText}`),
     });
     return crypto.createHash('sha1').update(payload).digest('hex').slice(0, 16);
   }
@@ -644,8 +761,8 @@ export class CognitiveMemoryEngine {
   }
 
   touchAffinityInteraction(userId, displayName = '', nowMs = Date.now()) {
-    const uid = String(userId ?? '').trim().replace(/^u(?=\d+$)/i, '');
-    if (!uid || uid === '0' || uid === 'self') return;
+    const uid = normalizeSpeakerId(userId);
+    if (!uid) return;
     const name = String(displayName || '').trim();
     const existing = this.db
       .prepare(`SELECT user_id, display_name FROM user_affinities WHERE user_id = ?`)
@@ -670,14 +787,15 @@ export class CognitiveMemoryEngine {
   }
 
   getAffinity(userId) {
-    const uid = String(userId ?? '').trim().replace(/^u(?=\d+$)/i, '');
+    const uid = normalizeSpeakerId(userId);
     if (!uid) return null;
     const row = this.db.prepare(`SELECT * FROM user_affinities WHERE user_id = ?`).get(uid);
     return this._hydrateAffinity(row);
   }
 
   getAffinitiesForUsers(userIds = []) {
-    const ids = [...new Set((userIds || []).map((x) => String(x ?? '').trim().replace(/^u(?=\d+$)/i, '')).filter(Boolean))];
+    const ids = [...new Set((userIds || []).map(normalizeSpeakerId).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b));
     if (ids.length === 0) return [];
     const out = [];
     for (const id of ids) {
@@ -697,7 +815,8 @@ export class CognitiveMemoryEngine {
   listAffinityEvents(userId = null, limit = 30) {
     const lim = clamp(limit, 1, 100);
     if (userId) {
-      const uid = String(userId).trim().replace(/^u(?=\d+$)/i, '');
+      const uid = normalizeSpeakerId(userId);
+      if (!uid) return [];
       return this.db
         .prepare(`SELECT * FROM affinity_events WHERE user_id = ? ORDER BY ts_ms DESC LIMIT ?`)
         .all(uid, lim);
@@ -720,8 +839,8 @@ export class CognitiveMemoryEngine {
     maxAbsDelta = 5,
     nowMs = Date.now(),
   }) {
-    const uid = String(userId ?? '').trim().replace(/^u(?=\d+$)/i, '');
-    if (!uid || uid === '0' || uid === 'self') {
+    const uid = normalizeSpeakerId(userId);
+    if (!uid) {
       return { ok: false, error: 'Valid numeric user_id is required' };
     }
     const existing = this.getAffinity(uid);

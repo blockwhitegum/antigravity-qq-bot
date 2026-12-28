@@ -1,6 +1,7 @@
 // Optional secondary runtime adapter: OpenAI-compatible HTTP API with native function calling.
 // Shares the exact same 4-tier Memory Engine, bounded episode rotation, and 5 lean MCP tools.
 
+import { normalizeSpeakerId } from '../memory/engine.mjs';
 import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
 
@@ -13,6 +14,7 @@ export class DirectLlmRuntimeAdapter {
     this.logger = logger;
     this.episodeHistory = new Map();
     this.episodeLastSeq = new Map();
+    this.episodeSpeakerSnapshots = new Map();
   }
 
   _apiCredentials() {
@@ -91,8 +93,10 @@ export class DirectLlmRuntimeAdapter {
   async runChatTurn({ chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '', nowMs = Date.now() }) {
     const startMs = Date.now();
     const creds = this._apiCredentials();
-    const activeSpeakerIds = [...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => m.userId))];
-    const coreHash = this.memory.getCoreSnapshotHash(chatKey, activeSpeakerIds) + ':' + estimateTokens(personaText);
+    const activeSpeakerIds = [
+      ...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)).filter(Boolean)),
+    ];
+    const coreHash = this.memory.getCoreSnapshotHash(chatKey, [], { includeSpeakerCards: false }) + ':' + estimateTokens(personaText);
     const activeEp = this.memory.getActiveEpisode(chatKey);
     const maxTurns = Number(this.config.runtime.maxEpisodeTurns) || 6;
     const idleMs = Number(this.config.runtime.episodeIdleMs) || 270_000;
@@ -106,6 +110,7 @@ export class DirectLlmRuntimeAdapter {
         this.memory.retireEpisode(activeEp.id, { status: 'archived', nowMs });
         this.episodeHistory.delete(activeEp.id);
         this.episodeLastSeq.delete(activeEp.id);
+        this.episodeSpeakerSnapshots.delete(activeEp.id);
       }
     }
 
@@ -117,16 +122,35 @@ export class DirectLlmRuntimeAdapter {
 
     if (reuse) {
       const prevSeq = this.episodeLastSeq.get(reuse.id) || 0;
+      const deltaMessages = recentMessages.filter((m) => m.seq > prevSeq);
+      const effectiveDeltaMsgs = deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2);
+      let snap = this.episodeSpeakerSnapshots.get(reuse.id);
+      if (!snap) {
+        snap = new Map();
+        this.episodeSpeakerSnapshots.set(reuse.id, snap);
+      }
+      const deltaSpeakerIds = [
+        ...new Set(effectiveDeltaMsgs.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)).filter(Boolean)),
+      ];
+      const deltaSpeakerCards = this.memory.getActiveSpeakerCards(chatKey, deltaSpeakerIds)
+        .filter((c) => {
+          const uid = String(c.userId);
+          return !snap.has(uid) || snap.get(uid) !== String(c.cardText || '');
+        });
       const delta = buildDeltaPrompt({
         chatKey,
-        deltaMessages: recentMessages.filter((m) => m.seq > prevSeq),
+        deltaMessages: effectiveDeltaMsgs,
         autoRecalls,
+        speakerCards: deltaSpeakerCards,
         triggerSummary,
         nowMs,
       });
       const history = this.episodeHistory.get(reuse.id);
       history.push({ role: 'user', content: delta.text });
       await this._runToolLoop(history, { model: creds.model });
+      for (const c of deltaSpeakerCards) {
+        snap.set(String(c.userId), String(c.cardText || ''));
+      }
       this.memory.bumpEpisodeTurn(reuse.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
       this.episodeLastSeq.set(reuse.id, latestSeq);
       this.memory.recordTelemetry({
@@ -161,6 +185,11 @@ export class DirectLlmRuntimeAdapter {
         ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
       ]),
     ].filter((u) => !denyUsers.includes(u));
+    const recentParticipantIds = !chatKey.startsWith('private:') && typeof this.memory.getRecentParticipantIds === 'function'
+      ? this.memory.getRecentParticipantIds(chatKey, { windowMs: 30 * 60_000, limit: 8, nowMs })
+      : [];
+    const speakerLookupIds = [...new Set([...activeSpeakerIds, ...recentParticipantIds])];
+    const speakerCards = this.memory.getActiveSpeakerCards(chatKey, speakerLookupIds);
     const frame = buildEpisodeFrame({
       chatKey,
       botSelfId,
@@ -170,7 +199,7 @@ export class DirectLlmRuntimeAdapter {
       sharedGroupCores,
       sharedGroupFiles,
       workingNotes: this.memory.getCoreBlock(chatKey, 'working_notes').content,
-      speakerCards: this.memory.getActiveSpeakerCards(chatKey, activeSpeakerIds),
+      speakerCards,
       allowedDmUsers,
       autoRecalls,
       slangMatches: this.memory.matchSlangInText(
@@ -196,6 +225,10 @@ export class DirectLlmRuntimeAdapter {
     });
     this.episodeHistory.set(ep.id, history);
     this.episodeLastSeq.set(ep.id, latestSeq);
+    this.episodeSpeakerSnapshots.set(
+      ep.id,
+      new Map(speakerCards.map((c) => [String(c.userId), String(c.cardText || '')]))
+    );
 
     await this._runToolLoop(history, { model: creds.model });
     this.memory.recordTelemetry({

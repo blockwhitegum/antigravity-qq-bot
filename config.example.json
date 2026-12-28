@@ -70,7 +70,7 @@
       "keywords": []
     },
     "rateLimit": {
-      "maxWakesPerHour": 12,
+      "maxWakesPerHour": 240,
       "maxSendsPerMinute": 32,
       "maxSendsPerHour": 480,
       "minWakeIntervalMs": 2500
@@ -92,6 +92,8 @@
       "enabled": true,
       "useLlm": true,
       "minNewMessages": 16,
+      "activeQuietMs": 90000,
+      "forceMaxPending": 80,
       "idleTriggerMs": 480000,
       "maxBatchMessages": 40,
       "checkIntervalMs": 60000

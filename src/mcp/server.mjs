@@ -411,7 +411,7 @@ export function createQqHubMcpServer({
         });
       }
       if (action === 'set_speaker_card') {
-        return memory.upsertMemberCard(chatKey, args.user_id, {
+        return memory.upsertMemberCard(chatKey, args.user_id ?? args.entity_id, {
           displayName: args.display_name || null,
           cardText: args.content ?? '',
           forceTrim: false,
@@ -422,7 +422,7 @@ export function createQqHubMcpServer({
       }
       if (action === 'update_affinity') {
         return memory.updateAffinity({
-          userId: args.user_id,
+          userId: args.user_id ?? args.entity_id,
           displayName: args.display_name || null,
           delta: args.delta ?? 0,
           mood: args.mood || null,

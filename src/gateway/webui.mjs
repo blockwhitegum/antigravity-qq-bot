@@ -443,7 +443,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <div class="row mt12">
               <div style="flex:1">
                 <label class="muted">每小时最大唤醒次数</label>
-                <input id="cfgMaxWakesHr" type="number" min="1" max="200" class="mt8" />
+                <input id="cfgMaxWakesHr" type="number" min="1" max="1000" class="mt8" />
               </div>
               <div style="flex:1">
                 <label class="muted">每分钟最大发送条数</label>
@@ -1137,7 +1137,7 @@ async function loadSettingsTab() {
   document.getElementById('cfgDenyUsers').value = (c.deny?.users || []).join(', ');
   document.getElementById('cfgOwnerQQ').value = c.ownerQQ || '';
   document.getElementById('cfgBotNames').value = (c.botNames || []).join(', ');
-  document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 60;
+  document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 240;
   document.getElementById('cfgMaxSendsMin').value = c.social?.rateLimit?.maxSendsPerMinute ?? 32;
   document.getElementById('cfgActiveProb').value = c.social?.activeReplyProbability ?? 0.85;
   document.getElementById('cfgAmbientProb').value = c.social?.ambientReplyProbability ?? 0.38;
@@ -1182,7 +1182,7 @@ async function saveSettings() {
       activeReplyProbability: Number(document.getElementById('cfgActiveProb').value),
       ambientReplyProbability: Number(document.getElementById('cfgAmbientProb').value),
       rateLimit: {
-        maxWakesPerHour: Number(document.getElementById('cfgMaxWakesHr').value) || 60,
+        maxWakesPerHour: Number(document.getElementById('cfgMaxWakesHr').value) || 240,
         maxSendsPerMinute: Number(document.getElementById('cfgMaxSendsMin').value) || 32
       }
     }

@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { normalizeSpeakerId } from '../memory/engine.mjs';
 import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
 import { extractTurnTranscript, inspectTurnSubagentState, parsePromptSections } from './transcript-reader.mjs';
@@ -77,6 +78,25 @@ export class AntigravityRuntimeAdapter {
     };
     // Tracks highest ingested seq already delivered into each active episode
     this.episodeLastSeq = new Map();
+    // Tracks speaker card text & affinity IDs already injected into each active episode
+    this.episodeSpeakerSnapshots = new Map();
+    this.episodeKnownAffinities = new Map();
+  }
+
+  _resolveSpeakerCards(chatKey, speakerIds = [], sharedGroups = []) {
+    if (chatKey.startsWith('private:') && sharedGroups.length > 0) {
+      const mergedCards = new Map();
+      for (const scopeKey of [...sharedGroups, chatKey]) {
+        for (const card of this.memory.getActiveSpeakerCards(scopeKey, speakerIds)) {
+          const prev = mergedCards.get(card.userId);
+          if (!prev || String(card.cardText || '').length >= String(prev.cardText || '').length) {
+            mergedCards.set(card.userId, card);
+          }
+        }
+      }
+      return [...mergedCards.values()].sort((a, b) => String(a.userId).localeCompare(String(b.userId)));
+    }
+    return this.memory.getActiveSpeakerCards(chatKey, speakerIds);
   }
 
   async _runAgentApi(args, { timeoutMs = 30_000 } = {}) {
@@ -290,9 +310,11 @@ export class AntigravityRuntimeAdapter {
     nowMs = Date.now(),
   }) {
     const startMs = Date.now();
-    const activeSpeakerIds = [...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => m.userId))];
+    const activeSpeakerIds = [
+      ...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)).filter(Boolean)),
+    ];
     const personaHash = crypto.createHash('sha1').update(String(personaText || '')).digest('hex').slice(0, 12);
-    const coreHash = `${this.memory.getCoreSnapshotHash(chatKey, activeSpeakerIds)}:${personaHash}`;
+    const coreHash = `${this.memory.getCoreSnapshotHash(chatKey, [], { includeSpeakerCards: false })}:${personaHash}`;
     const activeEp = this.memory.getActiveEpisode(chatKey);
 
     const maxTurns = Number(this.config.runtime.maxEpisodeTurns) || 6;
@@ -324,6 +346,8 @@ export class AntigravityRuntimeAdapter {
       } else {
         this.memory.retireEpisode(activeEp.id, { status: 'archived', nowMs });
         this.episodeLastSeq.delete(activeEp.id);
+        this.episodeSpeakerSnapshots.delete(activeEp.id);
+        this.episodeKnownAffinities.delete(activeEp.id);
         await this.archiveConversation(activeEp.conversationId);
       }
     }
@@ -339,10 +363,55 @@ export class AntigravityRuntimeAdapter {
     if (reuseEpisode) {
       const prevSeq = this.episodeLastSeq.get(reuseEpisode.id) || 0;
       const deltaMessages = recentMessages.filter((m) => m.seq > prevSeq);
+      const effectiveDeltaMsgs = deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2);
+
+      let snap = this.episodeSpeakerSnapshots.get(reuseEpisode.id);
+      let affSet = this.episodeKnownAffinities.get(reuseEpisode.id);
+      if (!snap || !affSet) {
+        const seedIds = [
+          ...new Set([
+            ...recentMessages
+              .filter((m) => !m.isSelf && m.seq <= prevSeq)
+              .map((m) => normalizeSpeakerId(m.userId))
+              .filter(Boolean),
+            ...(!chatKey.startsWith('private:') && typeof this.memory.getRecentParticipantIds === 'function'
+              ? this.memory.getRecentParticipantIds(chatKey, {
+                  windowMs: 30 * 60_000,
+                  limit: 8,
+                  nowMs: reuseEpisode.createdMs || nowMs,
+                })
+              : []),
+            ...(dmTargetId ? [dmTargetId] : []),
+          ]),
+        ];
+        const seedCards = this._resolveSpeakerCards(chatKey, seedIds, sharedGroups);
+        const seedAffs = typeof this.memory.getAffinitiesForUsers === 'function'
+          ? this.memory.getAffinitiesForUsers(seedIds)
+          : [];
+        snap = new Map(seedCards.map((c) => [String(c.userId), String(c.cardText || '')]));
+        affSet = new Set(seedAffs.map((a) => String(a.userId)));
+        this.episodeSpeakerSnapshots.set(reuseEpisode.id, snap);
+        this.episodeKnownAffinities.set(reuseEpisode.id, affSet);
+      }
+
+      const deltaSpeakerIds = [
+        ...new Set(effectiveDeltaMsgs.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)).filter(Boolean)),
+      ];
+      const deltaSpeakerCards = this._resolveSpeakerCards(chatKey, deltaSpeakerIds, sharedGroups)
+        .filter((c) => {
+          const uid = String(c.userId);
+          return !snap.has(uid) || snap.get(uid) !== String(c.cardText || '');
+        });
+      const deltaAffinities = typeof this.memory.getAffinitiesForUsers === 'function'
+        ? this.memory.getAffinitiesForUsers(deltaSpeakerIds).filter((a) => !affSet.has(String(a.userId)))
+        : [];
+
       const delta = buildDeltaPrompt({
         chatKey,
-        deltaMessages: deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2),
+        deltaMessages: effectiveDeltaMsgs,
         autoRecalls,
+        speakerCards: deltaSpeakerCards,
+        affinities: deltaAffinities,
         triggerSummary,
         nowMs,
       });
@@ -363,11 +432,19 @@ export class AntigravityRuntimeAdapter {
         );
         this.memory.retireEpisode(reuseEpisode.id, { status: 'archived', nowMs });
         this.episodeLastSeq.delete(reuseEpisode.id);
+        this.episodeSpeakerSnapshots.delete(reuseEpisode.id);
+        this.episodeKnownAffinities.delete(reuseEpisode.id);
         reuseEpisode = null;
         await this.archiveConversation(retiredConvId).catch(() => {});
       }
 
       if (sentDeltaOk && reuseEpisode) {
+        for (const c of deltaSpeakerCards) {
+          snap.set(String(c.userId), String(c.cardText || ''));
+        }
+        for (const a of deltaAffinities) {
+          affSet.add(String(a.userId));
+        }
         const waitRes = await this.waitForIdle(reuseEpisode.conversationId, {
           timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
           turnIndex: turnIdx,
@@ -466,28 +543,18 @@ export class AntigravityRuntimeAdapter {
     const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.memory.getRecentMediaIndex === 'function'
       ? this.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
       : [];
+    const recentParticipantIds = !chatKey.startsWith('private:') && typeof this.memory.getRecentParticipantIds === 'function'
+      ? this.memory.getRecentParticipantIds(chatKey, { windowMs: 30 * 60_000, limit: 8, nowMs })
+      : [];
     const speakerLookupIds = [
       ...new Set([
         ...activeSpeakerIds,
+        ...recentParticipantIds,
         ...(dmTargetId ? [dmTargetId] : []),
-        ...sharedGroupFiles.map((f) => f.userId).filter(Boolean),
+        ...sharedGroupFiles.map((f) => normalizeSpeakerId(f.userId)).filter(Boolean),
       ]),
     ];
-    let speakerCards = [];
-    if (chatKey.startsWith('private:') && sharedGroups.length > 0) {
-      const mergedCards = new Map();
-      for (const scopeKey of [...sharedGroups, chatKey]) {
-        for (const card of this.memory.getActiveSpeakerCards(scopeKey, speakerLookupIds)) {
-          const prev = mergedCards.get(card.userId);
-          if (!prev || String(card.cardText || '').length >= String(prev.cardText || '').length) {
-            mergedCards.set(card.userId, card);
-          }
-        }
-      }
-      speakerCards = [...mergedCards.values()];
-    } else {
-      speakerCards = this.memory.getActiveSpeakerCards(chatKey, speakerLookupIds);
-    }
+    const speakerCards = this._resolveSpeakerCards(chatKey, speakerLookupIds, sharedGroups);
     const affinities = typeof this.memory.getAffinitiesForUsers === 'function'
       ? this.memory.getAffinitiesForUsers(speakerLookupIds)
       : [];
@@ -543,6 +610,14 @@ export class AntigravityRuntimeAdapter {
       nowMs,
     });
     this.episodeLastSeq.set(ep.id, latestSeq);
+    this.episodeSpeakerSnapshots.set(
+      ep.id,
+      new Map(speakerCards.map((c) => [String(c.userId), String(c.cardText || '')]))
+    );
+    this.episodeKnownAffinities.set(
+      ep.id,
+      new Set(affinities.map((a) => String(a.userId)))
+    );
 
     const waitRes = await this.waitForIdle(created.conversationId, {
       timeoutMs: Number(this.config.runtime.turnTimeoutMs) || 180_000,
