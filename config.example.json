@@ -71,8 +71,8 @@
     },
     "rateLimit": {
       "maxWakesPerHour": 12,
-      "maxSendsPerMinute": 4,
-      "maxSendsPerHour": 30,
+      "maxSendsPerMinute": 32,
+      "maxSendsPerHour": 480,
       "minWakeIntervalMs": 2500
     }
   },

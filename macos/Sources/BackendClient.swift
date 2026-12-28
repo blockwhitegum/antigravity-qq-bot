@@ -50,7 +50,7 @@ final class BackendClient: ObservableObject {
     @Published var reverseWsPort: Int = 3021
     @Published var reverseWsPath: String = "/onebot/v11/ws"
     @Published var maxWakesPerHour: Int = 60
-    @Published var maxSendsPerMinute: Int = 8
+    @Published var maxSendsPerMinute: Int = 32
     @Published var activeReplyProbability: Double = 0.85
     @Published var ambientReplyProbability: Double = 0.38
     @Published var personaDrivenEngagement: Bool = true
@@ -767,7 +767,7 @@ final class BackendClient: ObservableObject {
             reverseWsPort = c.onebot?.reverseWs?.port ?? 3021
             reverseWsPath = c.onebot?.reverseWs?.path ?? "/onebot/v11/ws"
             maxWakesPerHour = c.social?.rateLimit?.maxWakesPerHour ?? 60
-            maxSendsPerMinute = c.social?.rateLimit?.maxSendsPerMinute ?? 8
+            maxSendsPerMinute = c.social?.rateLimit?.maxSendsPerMinute ?? 32
             activeReplyProbability = c.social?.activeReplyProbability ?? 0.85
             ambientReplyProbability = c.social?.ambientReplyProbability ?? 0.38
             personaDrivenEngagement = c.social?.personaDrivenEngagement ?? true

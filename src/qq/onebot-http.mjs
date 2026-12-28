@@ -68,8 +68,8 @@ export class SafeOneBotHttpClient {
 
   _checkSendRateLimit(nowMs = Date.now()) {
     const limits = this.config.social?.rateLimit ?? {};
-    const maxMin = Number(limits.maxSendsPerMinute) || 4;
-    const maxHr = Number(limits.maxSendsPerHour) || 30;
+    const maxMin = Number(limits.maxSendsPerMinute) || 32;
+    const maxHr = Number(limits.maxSendsPerHour) || 480;
     this.sendTimestamps = this.sendTimestamps.filter((t) => nowMs - t < 3_600_000);
     const inLastMin = this.sendTimestamps.filter((t) => nowMs - t < 60_000).length;
     if (inLastMin >= maxMin) {

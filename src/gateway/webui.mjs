@@ -447,7 +447,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
               </div>
               <div style="flex:1">
                 <label class="muted">每分钟最大发送条数</label>
-                <input id="cfgMaxSendsMin" type="number" min="1" max="30" class="mt8" />
+                <input id="cfgMaxSendsMin" type="number" min="1" max="120" class="mt8" />
               </div>
               <div style="flex:1">
                 <label class="muted">活跃跟聊概率 (0~1)</label>
@@ -1138,7 +1138,7 @@ async function loadSettingsTab() {
   document.getElementById('cfgOwnerQQ').value = c.ownerQQ || '';
   document.getElementById('cfgBotNames').value = (c.botNames || []).join(', ');
   document.getElementById('cfgMaxWakesHr').value = c.social?.rateLimit?.maxWakesPerHour ?? 60;
-  document.getElementById('cfgMaxSendsMin').value = c.social?.rateLimit?.maxSendsPerMinute ?? 8;
+  document.getElementById('cfgMaxSendsMin').value = c.social?.rateLimit?.maxSendsPerMinute ?? 32;
   document.getElementById('cfgActiveProb').value = c.social?.activeReplyProbability ?? 0.85;
   document.getElementById('cfgAmbientProb').value = c.social?.ambientReplyProbability ?? 0.38;
   document.getElementById('cfgPersonaDriven').checked = c.social?.personaDrivenEngagement !== false;
@@ -1183,7 +1183,7 @@ async function saveSettings() {
       ambientReplyProbability: Number(document.getElementById('cfgAmbientProb').value),
       rateLimit: {
         maxWakesPerHour: Number(document.getElementById('cfgMaxWakesHr').value) || 60,
-        maxSendsPerMinute: Number(document.getElementById('cfgMaxSendsMin').value) || 8
+        maxSendsPerMinute: Number(document.getElementById('cfgMaxSendsMin').value) || 32
       }
     }
   };

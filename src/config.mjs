@@ -102,8 +102,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     },
     rateLimit: {
       maxWakesPerHour: 60,
-      maxSendsPerMinute: 8,
-      maxSendsPerHour: 120,
+      maxSendsPerMinute: 32,
+      maxSendsPerHour: 480,
       minWakeIntervalMs: 2000,
     },
   },
