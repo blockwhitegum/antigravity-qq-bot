@@ -205,6 +205,7 @@ test('Management WebUI serves 6-tab Studio, Traces, Persona versioning, Live Con
     })).json();
     assert.equal(sim.ok, true);
     assert.equal(sim.frame.tokensEst > 0, true);
+    assert.match(sim.frame.text, /本轮接#999999/);
     assert.equal(sim.sections.some((s) => s.name === 'PERSONA'), true);
   } finally {
     await gw.stop();

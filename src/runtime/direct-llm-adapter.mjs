@@ -118,7 +118,8 @@ export class DirectLlmRuntimeAdapter {
   }
 
   async runChatTurn({
-    chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '', nowMs = Date.now(), prioritySeqs = [],
+    chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '', nowMs = Date.now(),
+    prioritySeqs = [], incomingSeqs = null,
   }) {
     const startMs = Date.now();
     const { model } = this._apiCredentials();
@@ -135,7 +136,7 @@ export class DirectLlmRuntimeAdapter {
     }
 
     const prompt = packChatTurn(this.memory, this.config, frame, {
-      recentMessages, triggerSummary, nowMs, cursor, prioritySeqs,
+      recentMessages, triggerSummary, nowMs, cursor, prioritySeqs, incomingSeqs,
     });
     const reusedEpisode = Boolean(ep);
     if (!ep) {

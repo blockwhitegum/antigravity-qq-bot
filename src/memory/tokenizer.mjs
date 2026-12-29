@@ -100,8 +100,10 @@ export function extractQueryTerms(query, maxTerms = 14) {
   return combined.slice(0, maxTerms);
 }
 
-export function buildFtsQuery(query, { operator = 'OR', maxTerms = 14 } = {}) {
-  const terms = extractQueryTerms(query, maxTerms);
+export function buildFtsQuery(query, { operator = 'OR', maxTerms = 14, skipTerms = null } = {}) {
+  const terms = skipTerms
+    ? extractQueryTerms(query, maxTerms + skipTerms.size).filter((t) => !skipTerms.has(t)).slice(0, maxTerms)
+    : extractQueryTerms(query, maxTerms);
   if (terms.length === 0) return '';
   const op = operator === 'AND' ? ' AND ' : ' OR ';
   return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(op);

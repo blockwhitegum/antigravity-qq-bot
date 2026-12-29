@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { isChatAllowed } from '../qq/onebot-http.mjs';
+import { isChatAllowed, isUserDenied } from '../qq/onebot-http.mjs';
 import { normalizeSpeakerId } from './engine.mjs';
-import { buildDeltaPrompt, buildEpisodeFrame } from './prompt-packer.mjs';
+import { buildDeltaPrompt, buildEpisodeFrame, DELTA_WINDOW_CHARS, packMessageWindow } from './prompt-packer.mjs';
+import { focusConversation } from './conversation-flow.mjs';
 
 function digest(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
@@ -22,7 +23,8 @@ export function resolveChatFrame(memory, config, { chatKey, personaText = '', bo
   const groupCore = memory.getCoreBlock(chatKey, 'group_core').content;
   const workingNotes = memory.getCoreBlock(chatKey, 'working_notes').content;
   const coreHash = digest([
-    chatKey, botSelfId, personaText, groupCore, workingNotes, [...sharedGroups].sort(), allowedDmUsers,
+    'chat-flow-v1', chatKey, botSelfId, personaText, groupCore, workingNotes, [...sharedGroups].sort(), allowedDmUsers,
+    config.deny?.users,
     config.ownerQQ, config.runtime?.ownerReadOtherDms, config.runtime?.mode, config.runtime?.model,
     config.runtime?.directLlm?.model, config.runtime?.allowComputerUse, config.runtime?.computerUseAllowOwnerGroupAt,
   ]);
@@ -51,6 +53,7 @@ function speakerCardsForChat(memory, chatKey, sharedGroups, ids) {
 // update to a previously seen card/fact is delivered even if its ID is stable.
 export function packChatTurn(memory, config, frame, {
   recentMessages = [], triggerSummary = '', nowMs = Date.now(), cursor = null, prioritySeqs = [],
+  incomingSeqs = null,
 }) {
   const { chatKey, sharedGroups } = frame;
   const dmTarget = chatKey.startsWith('private:') ? chatKey.slice(8) : '';
@@ -61,7 +64,16 @@ export function packChatTurn(memory, config, frame, {
     seen.set(key, hash);
     return true;
   };
-  const messages = cursor ? recentMessages.filter((m) => m.seq > cursor.seq) : recentMessages;
+  const local = recentMessages.filter((m) => (!m.chatKey || m.chatKey === chatKey) &&
+    (m.isSelf || !isUserDenied(config, m.userId)));
+  const messages = cursor ? local.filter((m) => m.seq > cursor.seq) : local;
+  const window = packMessageWindow(messages, {
+    maxChars: cursor ? DELTA_WINDOW_CHARS : config.memory?.workingWindowMaxChars || 2200,
+    nowMs, prioritySeqs,
+  });
+  const focus = focusConversation(memory, chatKey, {
+    messages: window.visible, recentMessages: local, incomingSeqs, prioritySeqs, nowMs, firstFrame: !cursor,
+  });
   const sharedGroupCores = [];
   let budget = 1400;
   for (const scope of sharedGroups.slice(0, 2)) {
@@ -76,15 +88,15 @@ export function packChatTurn(memory, config, frame, {
     .filter((f) => changed('file:' + f.seq + ':' + digest(f.name), [f.msgId, f.name]));
   const speakerIds = [...new Set([
     dmTarget,
-    ...messages.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)),
+    ...window.visible.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)),
     ...(!cursor && !dmTarget ? memory.getRecentParticipantIds(chatKey, { nowMs }) : []),
     ...sharedGroupFiles.map((f) => normalizeSpeakerId(f.userId)),
-  ].filter(Boolean))];
+  ].filter((id) => id && !isUserDenied(config, id)))];
   const currentCards = speakerCardsForChat(memory, chatKey, sharedGroups, speakerIds);
   const speakerCards = currentCards.filter((c) => changed('card:' + c.userId, [c.source, c.displayName, c.cardText]));
   const affinities = memory.getAffinitiesForUsers(speakerIds, { chatKey })
     .filter((a) => changed('affinity:' + a.userId, [a.displayName, a.score, a.mood, a.relationLabel]));
-  const slangMatches = memory.matchSlangInText([chatKey, ...sharedGroups], messages.filter((m) => !m.isSelf).map((m) => m.content).join(' '), 4)
+  const slangMatches = memory.matchSlangInText([chatKey, ...sharedGroups], focus.human.map((m) => m.content).join(' '), 4)
     .filter((s) => changed('slang:' + s.term, [s.chat_key, s.meaning, s.usage_hint]));
   const recalledIds = [...seen.keys()].filter((key) => key.startsWith('fact:')).map((key) => key.slice(5));
   const invalidated = memory.invalidatedFacts(recalledIds, [chatKey, ...sharedGroups]);
@@ -96,17 +108,15 @@ export function packChatTurn(memory, config, frame, {
     invalidated.push('speaker card u' + uid);
     seen.delete('card:' + uid);
   }
-  const autoRecalls = memory.autoRecallForWindow(chatKey, messages, { extraScopes: sharedGroups, nowMs })
+  const autoRecalls = memory.autoRecallForWindow(chatKey, focus.human, { extraScopes: sharedGroups, nowMs })
     .filter((f) => changed('fact:' + f.id, [f.entity, f.content]));
 
   const parts = {
     toolPrefix: config.runtime?.mode === 'antigravity' ? 'mcp_qq-agent_qq-hub_' : '',
     ...frame, sharedGroupCores, sharedGroupFiles, speakerCards, affinities, slangMatches,
-    autoRecalls, invalidated, triggerSummary, nowMs, prioritySeqs,
-    workingWindowMaxChars: config.memory?.workingWindowMaxChars || 2200,
+    autoRecalls, invalidated, triggerSummary: [triggerSummary, focus.hint].filter(Boolean).join('\n'), nowMs,
+    windowBlock: window.text,
   };
-  const prompt = cursor
-    ? buildDeltaPrompt({ ...parts, deltaMessages: messages })
-    : buildEpisodeFrame({ ...parts, recentMessages: messages });
-  return { ...prompt, autoRecalls, snapshot: [...seen], seq: recentMessages.at(-1)?.seq ?? cursor?.seq ?? 0 };
+  const prompt = cursor ? buildDeltaPrompt(parts) : buildEpisodeFrame(parts);
+  return { ...prompt, autoRecalls, snapshot: [...seen], seq: messages.at(-1)?.seq ?? cursor?.seq ?? 0 };
 }

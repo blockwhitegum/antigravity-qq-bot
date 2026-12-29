@@ -368,13 +368,13 @@ export class AntigravityRuntimeAdapter {
 
   async runChatTurn({
     chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '',
-    onSubagentWait = null, appDataDir, nowMs = Date.now(), prioritySeqs = [],
+    onSubagentWait = null, appDataDir, nowMs = Date.now(), prioritySeqs = [], incomingSeqs = null,
   }) {
     const startMs = Date.now();
     const model = this.config.runtime.model || 'gemini-helium-high';
     const deadline = startMs + (Number(this.config.runtime.turnTimeoutMs) || 180_000);
     const frame = resolveChatFrame(this.memory, this.config, { chatKey, personaText, botSelfId });
-    const context = { recentMessages, triggerSummary, nowMs, prioritySeqs };
+    const context = { recentMessages, triggerSummary, nowMs, prioritySeqs, incomingSeqs };
     let ep = this.memory.getActiveEpisode(chatKey);
     let cursor = ep && this.memory.getEpisodeCursor(ep);
     if (ep && (!cursor || ep.frozenCoreHash !== frame.coreHash ||

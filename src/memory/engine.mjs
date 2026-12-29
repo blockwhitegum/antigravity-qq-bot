@@ -27,6 +27,14 @@ export const DEFAULT_BUDGETS = Object.freeze({
   autoRecallMaxChars: 600,
 });
 
+// A single common bigram can otherwise score a recent, high-salience fact
+// above the automatic threshold. Keep complete terms for explicit searches.
+const WEAK_CHAT_TERMS = new Set([
+  '今天', '昨天', '明天', '今晚', '昨晚', '明晚', '每晚', '晚上', '晚点', '傍晚', '早上', '中午', '下午',
+  '现在', '刚才', '刚刚', '之前', '以前', '最近', '时候', '一下', '以后', '已经', '怎么', '什么', '为什',
+  '这个', '那个', '这样', '那样', '还是', '但是', '然后', '就是', '其实', '觉得', '真的', '原来', '可以',
+]);
+
 export const AFFINITY_STAGES = Object.freeze([
   { min: 0, max: 19.999, label: '疏离' },
   { min: 20, max: 39.999, label: '熟悉' },
@@ -1181,6 +1189,7 @@ export class CognitiveMemoryEngine {
     includeRawMessages = false,
     includeHistorical = false,
     automatic = false,
+    skipTerms = null,
     preferredSpeaker = null,
     reinforce = !automatic,
     limit = 6,
@@ -1200,8 +1209,7 @@ export class CognitiveMemoryEngine {
     const boostedEntity = canonicalEntityId(uid || preferredSpeaker);
     const kindFilter = kindSet ? [...kindSet].filter((k) => MEMORY_KINDS.includes(k)) : [];
     const kindClause = kindFilter.length ? 'AND m.kind IN (' + placeholders(kindFilter) + ')' : '';
-    const ftsQuery = buildFtsQuery(query);
-    const queryVec = buildSparseVector(query);
+    const ftsQuery = buildFtsQuery(query, { skipTerms });
 
     const candidateMap = new Map();
 
@@ -1247,6 +1255,7 @@ export class CognitiveMemoryEngine {
     }
 
     // 3) Score via Reciprocal Rank Fusion + Sparse Cosine + Recency + Salience + Entity Boost
+    const queryVec = query && candidateMap.size ? buildSparseVector(query) : null;
     const scored = [];
     for (const { row, bm25Rank } of candidateMap.values()) {
       if (kindSet && !kindSet.has(row.kind)) continue;
@@ -1354,6 +1363,7 @@ export class CognitiveMemoryEngine {
       query: queryText,
       preferredSpeaker: latestSpeaker,
       automatic: true,
+      skipTerms: WEAK_CHAT_TERMS,
       limit: this.budgets.autoRecallMaxItems,
       maxChars: this.budgets.autoRecallMaxChars,
       nowMs,

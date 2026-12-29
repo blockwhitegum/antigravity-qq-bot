@@ -388,6 +388,7 @@ export class ControlApiServer {
           });
           const { text, chars, tokensEst, autoRecalls } = packChatTurn(memory, config, info, {
             recentMessages: recent, triggerSummary: 'Dry-Run Simulator Preview', nowMs,
+            incomingSeqs: mockMsg.content ? [mockMsg.seq] : null,
           });
           const frame = { text, chars, tokensEst };
           return sendJson(res, 200, {
