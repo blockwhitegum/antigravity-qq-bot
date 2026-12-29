@@ -440,6 +440,53 @@ export class SocialRouter {
     return cur >= startH || cur < endH;
   }
 
+  _restoreProactive(chatKey, st, nowMs) {
+    const db = this.memory?.db;
+    if (!db || st.proactiveRestored) return;
+    const midnight = new Date(nowMs).setHours(0, 0, 0, 0);
+    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('proactive:' + chatKey);
+    let saved;
+    try { if (row) saved = JSON.parse(row.value); } catch {}
+    if (Number.isSafeInteger(saved?.at) && saved.at > 0 &&
+        Number.isSafeInteger(saved.count) && saved.count > 0 &&
+        Number.isSafeInteger(saved.seq) && saved.seq >= 0) {
+      st.lastProactiveMs = saved.at;
+      st.proactiveCountToday = saved.at >= midnight ? saved.count : 0;
+      // A group reply cannot satisfy a pending DM, even for the same user.
+      st.awaitingProactiveReply = !db.prepare(
+        'SELECT 1 FROM messages WHERE chat_key = ? AND seq > ? AND is_self = 0 LIMIT 1'
+      ).get(chatKey, saved.seq);
+    } else {
+      // First start after upgrading. Traces record completion, while cooldown
+      // and daily quotas begin at wake time (which can be before midnight).
+      const filter = "FROM turn_traces WHERE chat_key = ? AND kind = 'reply' " +
+        "AND instr(trigger_summary, 'Reasons=[proactive_checkin]') = 1";
+      const last = db.prepare('SELECT ts_ms - latency_ms AS started ' + filter +
+        ' ORDER BY ts_ms DESC LIMIT 1').get(chatKey);
+      if (last) {
+        st.lastProactiveMs = last.started;
+        st.proactiveCountToday = db.prepare('SELECT COUNT(*) AS n ' + filter +
+          ' AND ts_ms >= ? AND ts_ms - latency_ms >= ?').get(chatKey, midnight, midnight).n;
+        st.awaitingProactiveReply = !db.prepare(
+          'SELECT 1 FROM messages WHERE chat_key = ? AND ts_ms > ? AND is_self = 0 LIMIT 1'
+        ).get(chatKey, last.started);
+      }
+    }
+    if (st.lastPeerMsgMs > st.lastProactiveMs) st.awaitingProactiveReply = false;
+    st.proactiveRestored = true;
+  }
+
+  _reserveProactive(chatKey, at, count) {
+    const db = this.memory?.db;
+    if (!db) return;
+    // Reserve before invoking the model. A crash between sending to QQ and
+    // writing the trace must not cause a second check-in after restart.
+    const { seq } = db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM messages WHERE chat_key = ?').get(chatKey);
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+      'proactive:' + chatKey, JSON.stringify({ at, count, seq })
+    );
+  }
+
   /**
    * Periodic proactive check-in evaluator (0 LLM tokens unless triggered).
    * Respects quiet hours, idle threshold, daily cap, cooldown, and never double-texts
@@ -473,6 +520,7 @@ export class SocialRouter {
         st.proactiveDayKey = dayKey;
         st.proactiveCountToday = 0;
       }
+      this._restoreProactive(chatKey, st, nowMs);
       if (st.mode === 'quiet' || st.muteUntilMs > nowMs) continue;
       if (st.awaitingProactiveReply) continue;
       if (st.proactiveCountToday >= maxPerDay) continue;
@@ -510,6 +558,7 @@ export class SocialRouter {
       const gate = this._canWakeNow(chatKey, nowMs, { isExplicitDirect: false });
       if (!gate.ok) continue;
 
+      this._reserveProactive(chatKey, nowMs, st.proactiveCountToday + 1);
       st.lastProactiveMs = nowMs;
       st.proactiveCountToday += 1;
       st.awaitingProactiveReply = true;
