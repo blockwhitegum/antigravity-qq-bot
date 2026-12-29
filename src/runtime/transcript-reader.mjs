@@ -23,8 +23,8 @@ export function resolveTranscriptPaths(conversationId, appDataDir = resolveAntig
 }
 
 function readJsonlLines(filePath) {
-  if (!fs.existsSync(filePath)) return [];
-  const raw = fs.readFileSync(filePath, 'utf8');
+  let raw;
+  try { raw = fs.readFileSync(filePath, 'utf8'); } catch { return []; }
   const out = [];
   for (const line of raw.split(/\r?\n/)) {
     const t = line.trim();
@@ -47,7 +47,7 @@ function isTurnStartStep(step) {
   return false;
 }
 
-function sliceTurnSteps(compactSteps, turnIndex = null) {
+export function sliceTurnSteps(compactSteps, turnIndex = null) {
   const turnIndices = [];
   compactSteps.forEach((s, i) => {
     if (isTurnStartStep(s)) turnIndices.push(i);
@@ -55,17 +55,43 @@ function sliceTurnSteps(compactSteps, turnIndex = null) {
 
   let startIdx = 0;
   let endIdx = compactSteps.length;
+  const requested = Number(turnIndex);
+  // Antigravity can report IDLE before it appends the next USER_INPUT.
+  // Never attribute the preceding turn's tools, tokens or replies to this turn.
+  if (requested > turnIndices.length && (turnIndices.length || requested > 1)) return [];
   if (turnIndices.length > 0) {
-    const requested = turnIndex === null || turnIndex === undefined ? null : Number(turnIndex);
-    const slot =
-      requested !== null && Number.isFinite(requested) && requested >= 1 && turnIndices.length >= requested
-        ? requested - 1
-        : turnIndices.length - 1;
+    const slot = Number.isInteger(requested) && requested >= 1 ? requested - 1 : turnIndices.length - 1;
     startIdx = turnIndices[slot];
     endIdx = slot + 1 < turnIndices.length ? turnIndices[slot + 1] : compactSteps.length;
   }
 
   return compactSteps.slice(startIdx, endIdx);
+}
+
+// Compact logs store each argument as JSON text. Decode one layer only.
+function decodeArgument(value) {
+  if (typeof value !== 'string' || !/^\s*["[{]/.test(value)) return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
+export function decodeToolCall(tc, following) {
+  const source = decodeArgument(tc.args) || {};
+  const nested = tc.name === 'call_mcp_tool';
+  const name = String(nested ? decodeArgument(source.ToolName) : tc.name || '');
+  const raw = nested ? decodeArgument(source.Arguments) : source;
+  const args = Object.fromEntries(Object.entries(raw || {}).map(([k, v]) => [k, decodeArgument(v)]));
+  const step = following?.type === 'GENERIC' ? following : null;
+  let receipt = null;
+  for (const line of String(step?.content || '').split(/\r?\n/)) {
+    if (!/^\s*\{/.test(line)) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (typeof obj?.ok === 'boolean') { receipt = obj; break; }
+    } catch {}
+  }
+  const failed = ['ERROR', 'INVALID'].includes(step?.status) || receipt?.ok === false;
+  const status = failed ? 'ERROR' : step?.status || 'PENDING';
+  return { name, args, status, receipt };
 }
 
 /**
@@ -79,6 +105,10 @@ export function inspectTurnSubagentState(
   { appDataDir = resolveAntigravityAppDataDir() } = {}
 ) {
   const empty = {
+    transcriptPresent: false,
+    turnStarted: false,
+    hasPlanner: false,
+    terminalError: false,
     hasSubagents: false,
     spawnedIds: [],
     pendingSubagentIds: [],
@@ -90,8 +120,12 @@ export function inspectTurnSubagentState(
   const compactSteps = readJsonlLines(paths.compact);
   if (compactSteps.length === 0) return empty;
 
+  empty.transcriptPresent = true;
   const slice = sliceTurnSteps(compactSteps, turnIndex);
   if (slice.length === 0) return empty;
+  empty.turnStarted = true;
+  empty.hasPlanner = slice.some((s) => s.type === 'PLANNER_RESPONSE');
+  empty.terminalError = slice.at(-1)?.type === 'ERROR_MESSAGE';
 
   const spawnedMap = new Map();
   for (let idx = 0; idx < slice.length; idx += 1) {
@@ -156,6 +190,7 @@ export function inspectTurnSubagentState(
 
   const allSettled = pendingSubagentIds.length === 0 && !awaitingSpawnFlush && !awaitingPostWakePlanner;
   return {
+    ...empty,
     hasSubagents: true,
     spawnedIds: [...spawnedMap.keys()],
     pendingSubagentIds,
@@ -206,20 +241,21 @@ function summarizeSubagentTranscript(subagentId, appDataDir) {
 export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDir = resolveAntigravityAppDataDir() } = {}) {
   const paths = resolveTranscriptPaths(conversationId, appDataDir);
   const compactSteps = readJsonlLines(paths.compact);
-  if (compactSteps.length === 0) {
-    return { found: false, thinkingSteps: [], toolCalls: [], totals: null, model: '' };
+  const slice = sliceTurnSteps(compactSteps, turnIndex);
+  if (slice.length === 0) {
+    return { found: false, thinkingSteps: [], toolCalls: [], sentMessages: [], confirmedMessages: [], totals: null, model: '' };
   }
 
   let fullSteps = null;
   const getFullStep = (idx) => {
-    if (fullSteps === null) fullSteps = readJsonlLines(paths.full);
-    return fullSteps.find((s) => s.step_index === idx) || null;
+    if (fullSteps === null) fullSteps = new Map(readJsonlLines(paths.full).map((s) => [s.step_index, s]));
+    return fullSteps.get(idx) || null;
   };
 
-  const slice = sliceTurnSteps(compactSteps, turnIndex);
   const thinkingSteps = [];
   const toolCalls = [];
   const sentMessages = [];
+  const confirmedMessages = [];
   const spawnedSubagents = [];
   const seenSubagentIds = new Set();
   let model = '';
@@ -228,6 +264,14 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
   let outputTokens = 0;
   let plannerRounds = 0;
   let assistantText = '';
+  let failedTools = 0;
+  let confirmedSends = 0;
+  let failedSends = 0;
+  let partialSends = 0;
+  let pendingSends = 0;
+  let pendingMutations = 0;
+  let confirmedMutations = 0;
+  let failedMutations = 0;
 
   for (let idx = 0; idx < slice.length; idx += 1) {
     const step = slice[idx];
@@ -276,23 +320,40 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
       }
 
       if (Array.isArray(resolved.tool_calls)) {
-        for (const tc of resolved.tool_calls) {
+        for (const [offset, tc] of resolved.tool_calls.entries()) {
+          const following = slice[idx + offset + 1];
+          const { name: tool, args, status, receipt } = decodeToolCall(tc, following);
+          const isSend = /(?:^|_)qq_send$/.test(tool);
+          const isMutation = /(?:^|_)memory_mutate$/.test(tool);
           toolCalls.push({
             stepIndex: resolved.step_index,
             name: String(tc.name || ''),
-            args: tc.args ?? {},
+            args: tc.name === 'call_mcp_tool' ? { ToolName: tool, Arguments: args } : args,
+            status: receipt?.partial && status === 'DONE' ? 'PARTIAL' : status,
           });
-          if (String(tc.name || '').includes('qq_send')) {
-            const rawMsgs = tc.args?.messages ?? tc.args?.Arguments?.messages;
-            const rawShot = tc.args?.image_shot ?? tc.args?.Arguments?.image_shot;
-            if (rawShot) {
-              if (rawMsgs) {
-                sentMessages.push({ messages: rawMsgs, image_shot: rawShot });
-              } else {
-                sentMessages.push(`[image_shot:${rawShot}]`);
-              }
-            } else if (rawMsgs) {
-              sentMessages.push(rawMsgs);
+          if (status === 'ERROR') {
+            failedTools += 1;
+            if (isSend) failedSends += 1;
+            if (isMutation) failedMutations += 1;
+            continue;
+          }
+          const confirmed = status === 'DONE' && receipt?.ok === true;
+          if (confirmed) {
+            if (isSend) confirmedSends += 1;
+            if (isMutation) confirmedMutations += 1;
+          } else {
+            if (isSend) pendingSends += 1;
+            if (isMutation) pendingMutations += 1;
+          }
+          if (isSend) {
+            if (confirmed && receipt.partial) partialSends += 1;
+            const texts = receipt?.sentTexts;
+            const msg = Array.isArray(texts) ? texts : receipt?.partial ? null : args.messages;
+            const shot = receipt?.sentImage === false ? null : args.image_shot;
+            const payload = shot ? (msg ? { messages: msg, image_shot: shot } : '[image_shot:' + shot + ']') : msg;
+            if (payload) {
+              sentMessages.push(payload);
+              if (confirmed) confirmedMessages.push(payload);
             }
           }
         }
@@ -317,6 +378,16 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
     thinkingSteps,
     toolCalls,
     sentMessages,
+    confirmedMessages,
+    partialSends,
+    pendingSends,
+    pendingMutations,
+    failedTools,
+    failedSends,
+    confirmedSends,
+    failedMutations,
+    confirmedMutations,
+    terminalError: slice.at(-1)?.type === 'ERROR_MESSAGE',
     assistantText,
     totals: {
       inputTokens,

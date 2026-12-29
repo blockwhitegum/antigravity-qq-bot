@@ -1,9 +1,8 @@
 // Optional secondary runtime adapter: OpenAI-compatible HTTP API with native function calling.
 // Shares the exact same 4-tier Memory Engine, bounded episode rotation, and 5 lean MCP tools.
 
-import { normalizeSpeakerId } from '../memory/engine.mjs';
-import { buildDeltaPrompt, buildEpisodeFrame } from '../memory/prompt-packer.mjs';
-import { estimateTokens } from '../memory/tokenizer.mjs';
+import { allowsChatTool } from '../qq/chat-scope.mjs';
+import { packChatTurn, resolveChatFrame, sharedGroupsForChat } from '../memory/chat-context.mjs';
 
 export class DirectLlmRuntimeAdapter {
   constructor({ config, memoryEngine, mcpServer, fetchImpl = globalThis.fetch, logger = () => {} }) {
@@ -13,8 +12,6 @@ export class DirectLlmRuntimeAdapter {
     this.fetchImpl = fetchImpl;
     this.logger = logger;
     this.episodeHistory = new Map();
-    this.episodeLastSeq = new Map();
-    this.episodeSpeakerSnapshots = new Map();
   }
 
   _apiCredentials() {
@@ -42,9 +39,17 @@ export class DirectLlmRuntimeAdapter {
     }));
   }
 
-  async _runToolLoop(messages, { model, maxSteps = 5 }) {
+  async _runToolLoop(messages, { model, maxSteps = 5, chatKey, consolidating = false, deadline, outcomes = {} }) {
     const creds = this._apiCredentials();
-    const tools = this._openAiTools();
+    const tools = this._openAiTools().filter((t) =>
+      !consolidating || ['memory_recall', 'memory_mutate', 'qq_context'].includes(t.function.name)
+    );
+    const sharedGroups = sharedGroupsForChat(this.memory, this.config, chatKey);
+    const remaining = () => {
+      const ms = Math.floor(deadline - Date.now());
+      if (ms <= 0) throw new Error('Direct LLM turn timed out');
+      return ms;
+    };
 
     for (let step = 0; step < maxSteps; step += 1) {
       const res = await this.fetchImpl(`${creds.baseUrl}/chat/completions`, {
@@ -60,189 +65,109 @@ export class DirectLlmRuntimeAdapter {
           tool_choice: 'auto',
           max_tokens: creds.maxTokens,
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(Math.min(60_000, remaining())),
       });
       if (!res.ok) {
-        const txt = await res.text().catch(() => '');
-        throw new Error(`Direct LLM HTTP ${res.status}: ${txt.slice(0, 300)}`);
+        throw new Error('Direct LLM HTTP ' + res.status);
       }
       const data = await res.json();
       const choice = data?.choices?.[0]?.message;
-      if (!choice) break;
+      if (!choice) throw new Error('Direct LLM missing response');
       messages.push(choice);
 
       const calls = choice.tool_calls;
       if (!Array.isArray(calls) || calls.length === 0) {
-        return { steps: step + 1, usage: data.usage ?? null };
+        return { steps: step + 1, usage: data.usage ?? null, skipped: /^SKIP$/i.test(String(choice.content || '').trim()) };
       }
 
       for (const tc of calls) {
         let parsedArgs = {};
         try { parsedArgs = JSON.parse(tc.function?.arguments || '{}'); } catch {}
-        const result = await this.mcp.callToolDirect(tc.function?.name, parsedArgs);
+        remaining();
+        const tool = tc.function?.name;
+        const allowed = allowsChatTool({
+          source: chatKey, target: String(parsedArgs?.chat_key ?? '').trim(), tool, config: this.config,
+          sharedGroups, consolidating,
+        });
+        let content = '{"ok":false,"error":"Chat access denied for this session."}';
+        if (allowed) {
+          const mutating = tool === 'memory_mutate';
+          if (mutating) outcomes.pendingMutations = (outcomes.pendingMutations || 0) + 1;
+          const result = await this.mcp.callToolDirect(tool, parsedArgs);
+          content = result.content?.[0]?.text || '{}';
+          let receipt;
+          try { receipt = JSON.parse(content); } catch {}
+          if (mutating && typeof receipt?.ok === 'boolean') {
+            outcomes.pendingMutations--;
+            const name = receipt.ok ? 'confirmedMutations' : 'failedMutations';
+            outcomes[name] = (outcomes[name] || 0) + 1;
+          }
+          if (tool === 'qq_send') {
+            if (receipt?.partial) throw new Error('SEND_PARTIAL');
+            if (receipt?.ok !== true) throw new Error('SEND_FAILED');
+          }
+        }
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: result.content?.[0]?.text || '{}',
+          content,
         });
       }
     }
-    return { steps: maxSteps, usage: null };
+    throw new Error('Direct LLM tool step limit reached');
   }
 
-  async runChatTurn({ chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '', nowMs = Date.now() }) {
+  async runChatTurn({
+    chatKey, botSelfId = '', personaText = '', recentMessages = [], triggerSummary = '', nowMs = Date.now(), prioritySeqs = [],
+  }) {
     const startMs = Date.now();
-    const creds = this._apiCredentials();
-    const activeSpeakerIds = [
-      ...new Set(recentMessages.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)).filter(Boolean)),
-    ];
-    const coreHash = this.memory.getCoreSnapshotHash(chatKey, [], { includeSpeakerCards: false }) + ':' + estimateTokens(personaText);
-    const activeEp = this.memory.getActiveEpisode(chatKey);
-    const maxTurns = Number(this.config.runtime.maxEpisodeTurns) || 6;
-    const idleMs = Number(this.config.runtime.episodeIdleMs) || 270_000;
-    const latestSeq = recentMessages.length > 0 ? recentMessages[recentMessages.length - 1].seq : 0;
-
-    let reuse = null;
-    if (activeEp && this.episodeHistory.has(activeEp.id)) {
-      const valid = nowMs - activeEp.lastActiveMs <= idleMs && activeEp.turnCount < maxTurns && activeEp.frozenCoreHash === coreHash;
-      if (valid) reuse = activeEp;
-      else {
-        this.memory.retireEpisode(activeEp.id, { status: 'archived', nowMs });
-        this.episodeHistory.delete(activeEp.id);
-        this.episodeLastSeq.delete(activeEp.id);
-        this.episodeSpeakerSnapshots.delete(activeEp.id);
-      }
+    const { model } = this._apiCredentials();
+    const frame = resolveChatFrame(this.memory, this.config, { chatKey, personaText, botSelfId });
+    let ep = this.memory.getActiveEpisode(chatKey);
+    let cursor = ep && this.memory.getEpisodeCursor(ep);
+    if (ep && (!cursor || !this.episodeHistory.has(ep.id) || ep.frozenCoreHash !== frame.coreHash ||
+        ep.turnCount >= (Number(this.config.runtime.maxEpisodeTurns) || 6) ||
+        nowMs - ep.lastActiveMs > (Number(this.config.runtime.episodeIdleMs) || 270_000))) {
+      this.memory.retireEpisode(ep.id, { status: 'archived', nowMs });
+      this.episodeHistory.delete(ep.id);
+      ep = null;
+      cursor = null;
     }
 
-    const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
-    const sharedGroups = dmTargetId && typeof this.memory.resolveSharedGroupsForUser === 'function'
-      ? this.memory.resolveSharedGroupsForUser(dmTargetId, this.config.allow?.groups || [], { ownerQQ: this.config.ownerQQ })
-      : [];
-    const autoRecalls = this.memory.autoRecallForWindow(chatKey, recentMessages, { extraScopes: sharedGroups, nowMs });
-
-    if (reuse) {
-      const prevSeq = this.episodeLastSeq.get(reuse.id) || 0;
-      const deltaMessages = recentMessages.filter((m) => m.seq > prevSeq);
-      const effectiveDeltaMsgs = deltaMessages.length > 0 ? deltaMessages : recentMessages.slice(-2);
-      let snap = this.episodeSpeakerSnapshots.get(reuse.id);
-      if (!snap) {
-        snap = new Map();
-        this.episodeSpeakerSnapshots.set(reuse.id, snap);
-      }
-      const deltaSpeakerIds = [
-        ...new Set(effectiveDeltaMsgs.filter((m) => !m.isSelf).map((m) => normalizeSpeakerId(m.userId)).filter(Boolean)),
-      ];
-      const deltaSpeakerCards = this.memory.getActiveSpeakerCards(chatKey, deltaSpeakerIds)
-        .filter((c) => {
-          const uid = String(c.userId);
-          return !snap.has(uid) || snap.get(uid) !== String(c.cardText || '');
-        });
-      const delta = buildDeltaPrompt({
-        chatKey,
-        deltaMessages: effectiveDeltaMsgs,
-        autoRecalls,
-        speakerCards: deltaSpeakerCards,
-        triggerSummary,
-        nowMs,
+    const prompt = packChatTurn(this.memory, this.config, frame, {
+      recentMessages, triggerSummary, nowMs, cursor, prioritySeqs,
+    });
+    const reusedEpisode = Boolean(ep);
+    if (!ep) {
+      ep = this.memory.createEpisode({
+        chatKey, conversationId: 'direct_' + startMs, frozenCoreHash: frame.coreHash,
+        promptTokensEst: prompt.tokensEst, nowMs,
       });
-      const history = this.episodeHistory.get(reuse.id);
-      history.push({ role: 'user', content: delta.text });
-      await this._runToolLoop(history, { model: creds.model });
-      for (const c of deltaSpeakerCards) {
-        snap.set(String(c.userId), String(c.cardText || ''));
-      }
-      this.memory.bumpEpisodeTurn(reuse.id, { deltaTokensEst: delta.tokensEst, nowMs: Date.now() });
-      this.episodeLastSeq.set(reuse.id, latestSeq);
-      this.memory.recordTelemetry({
-        chatKey,
-        kind: 'reply',
-        episodeId: reuse.id,
-        turnIndex: reuse.turnCount + 1,
-        model: creds.model,
-        promptTokensEst: delta.tokensEst,
-        deltaTokensEst: delta.tokensEst,
-        cachedPrefixTokensEst: reuse.promptTokensEst,
-        latencyMs: Date.now() - startMs,
-      });
-      return { ok: true, reusedEpisode: true, episodeId: reuse.id };
+      this.episodeHistory.set(ep.id, [
+        { role: 'system', content: 'You are a QQ chat participant. Output text is private. Call qq_send to speak.' },
+      ]);
     }
-
-    const sharedGroupCores = chatKey.startsWith('private:')
-      ? sharedGroups.slice(0, 2).map((grpKey) => ({
-          chatKey: grpKey,
-          content: String(this.memory.getCoreBlock(grpKey, 'group_core').content || '').trim(),
-        })).filter((g) => g.content)
-      : [];
-    const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.memory.getRecentMediaIndex === 'function'
-      ? this.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
-      : [];
-    const ownerId = String(this.config.ownerQQ || '').trim();
-    const denyPrivate = this.config.deny?.private || [];
-    const denyUsers = this.config.deny?.users || [];
-    const allowedDmUsers = [
-      ...new Set([
-        ...(this.config.allow?.private || []),
-        ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
-      ]),
-    ].filter((u) => !denyUsers.includes(u));
-    const recentParticipantIds = !chatKey.startsWith('private:') && typeof this.memory.getRecentParticipantIds === 'function'
-      ? this.memory.getRecentParticipantIds(chatKey, { windowMs: 30 * 60_000, limit: 8, nowMs })
-      : [];
-    const speakerLookupIds = [...new Set([...activeSpeakerIds, ...recentParticipantIds])];
-    const speakerCards = this.memory.getActiveSpeakerCards(chatKey, speakerLookupIds);
-    const frame = buildEpisodeFrame({
-      chatKey,
-      botSelfId,
-      personaText,
-      groupCore: this.memory.getCoreBlock(chatKey, 'group_core').content,
-      sharedGroups,
-      sharedGroupCores,
-      sharedGroupFiles,
-      workingNotes: this.memory.getCoreBlock(chatKey, 'working_notes').content,
-      speakerCards,
-      allowedDmUsers,
-      autoRecalls,
-      slangMatches: this.memory.matchSlangInText(
-        chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
-        recentMessages.map((m) => m.content).join(' '),
-        4
-      ),
-      recentMessages,
-      triggerSummary,
-      nowMs,
-    });
-
-    const history = [
-      { role: 'system', content: 'You are a QQ chat participant. Output text is private thought; call qq_send to speak.' },
-      { role: 'user', content: frame.text },
-    ];
-    const ep = this.memory.createEpisode({
-      chatKey,
-      conversationId: `direct_${Date.now()}`,
-      frozenCoreHash: coreHash,
-      promptTokensEst: frame.tokensEst,
-      nowMs,
-    });
-    this.episodeHistory.set(ep.id, history);
-    this.episodeLastSeq.set(ep.id, latestSeq);
-    this.episodeSpeakerSnapshots.set(
-      ep.id,
-      new Map(speakerCards.map((c) => [String(c.userId), String(c.cardText || '')]))
-    );
-
-    await this._runToolLoop(history, { model: creds.model });
+    const history = this.episodeHistory.get(ep.id);
+    history.push({ role: 'user', content: prompt.text });
+    try {
+      await this._runToolLoop(history, {
+        model, chatKey, deadline: startMs + (Number(this.config.runtime.turnTimeoutMs) || 180_000),
+      });
+    } catch (err) {
+      this.memory.retireEpisode(ep.id, { status: 'archived' });
+      this.episodeHistory.delete(ep.id);
+      throw err;
+    }
+    if (reusedEpisode) this.memory.bumpEpisodeTurn(ep.id, { deltaTokensEst: prompt.tokensEst });
+    const turnIndex = reusedEpisode ? ep.turnCount + 1 : 1;
+    this.memory.saveEpisodeCursor(ep, { seq: prompt.seq, turn: turnIndex, snapshot: prompt.snapshot });
     this.memory.recordTelemetry({
-      chatKey,
-      kind: 'reply',
-      episodeId: ep.id,
-      turnIndex: 1,
-      model: creds.model,
-      promptTokensEst: frame.tokensEst,
-      deltaTokensEst: frame.tokensEst,
-      cachedPrefixTokensEst: 0,
+      chatKey, kind: 'reply', episodeId: ep.id, turnIndex, model,
+      promptTokensEst: prompt.tokensEst, deltaTokensEst: prompt.tokensEst,
+      cachedPrefixTokensEst: reusedEpisode ? ep.promptTokensEst : 0,
       latencyMs: Date.now() - startMs,
     });
-    return { ok: true, reusedEpisode: false, episodeId: ep.id };
+    return { ok: true, reusedEpisode, turnIndex, episodeId: ep.id, deltaTokensEst: prompt.tokensEst };
   }
 
   async runConsolidationTurn({ chatKey, prompt, tokensEst }) {
@@ -252,7 +177,15 @@ export class DirectLlmRuntimeAdapter {
       { role: 'system', content: 'You are a background memory consolidator. Use memory_mutate only; never call qq_send.' },
       { role: 'user', content: prompt },
     ];
-    await this._runToolLoop(history, { model: creds.consolidatorModel, maxSteps: 8 });
+    const outcomes = {};
+    let result;
+    try {
+      result = await this._runToolLoop(history, {
+        model: creds.consolidatorModel, maxSteps: 8, chatKey, consolidating: true, deadline: startMs + 90_000, outcomes,
+      });
+    } catch {
+      return { ok: false, ...outcomes };
+    }
     this.memory.recordTelemetry({
       chatKey,
       kind: 'consolidate',
@@ -262,6 +195,7 @@ export class DirectLlmRuntimeAdapter {
       deltaTokensEst: tokensEst,
       latencyMs: Date.now() - startMs,
     });
-    return { ok: true };
+    const ok = !outcomes.pendingMutations && !outcomes.failedMutations && (result.skipped || outcomes.confirmedMutations > 0);
+    return { ok, ...outcomes };
   }
 }
