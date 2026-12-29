@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   atomicWriteJson,
@@ -15,7 +16,10 @@ import {
 } from '../config.mjs';
 import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
-import { buildConsolidationPrompt, runHeuristicConsolidation } from '../memory/consolidator.mjs';
+import { sharedGroupsForChat } from '../memory/chat-context.mjs';
+import {
+  buildConsolidationPrompt, runHeuristicConsolidation, selectConsolidationBatch, selectConsolidationFacts,
+} from '../memory/consolidator.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { isChatAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import {
@@ -56,6 +60,7 @@ export class QqBotGateway {
     runtimeAdapter = null,
     openFileExecutor = null,
     cuaHelperBin = null,
+    fetchNtqq = globalThis.fetch,
     logger = (msg) => console.error(`[qq-gateway ${new Date().toISOString()}] ${msg}`),
   } = {}) {
     this.config = config || loadConfig();
@@ -141,13 +146,18 @@ export class QqBotGateway {
     this.selfCheckTimer = null;
     this.selfCheckInitTimer = null;
     this.lastSelfCheck = null;
+    this.lastTurnFailure = null;
+    this.lastTurnSuccessMs = 0;
+    this._bridgeFailures = 0;
     this._selfCheckInFlight = null;
     this.consolidatingChats = new Set();
+    this.deferredBatches = new Map();
     this.controlEndpoint = null;
     this.reverseWsEndpoint = null;
     this.cuaGrantRenewIntervalMs = 15_000;
     this.openFileExecutor = openFileExecutor;
     this.cuaHelperBin = cuaHelperBin;
+    this.fetchNtqq = fetchNtqq;
     this.keepAwakeProc = null;
     this._started = false;
     this._cuaStatusCache = null;
@@ -322,6 +332,7 @@ export class QqBotGateway {
     this.onebotHttp.config = updated;
     this.router.config = updated;
     this.runtime.config = updated;
+    this.mcpBundle.updateConfig(updated);
     this.controlServer.config = updated;
     this.reloadPersonaProfile();
     this._syncKeepDisplayAwake();
@@ -488,10 +499,37 @@ export class QqBotGateway {
   }
 
   async _handleWake(chatKey, wakeCtx) {
+    try {
+      await this._runWake(chatKey, wakeCtx);
+    } catch (err) {
+      const reason = /^agentapi [a-z-]+: [a-z ]+$/.test(err?.message || '') ? err.message : 'RUNTIME_ERROR';
+      this._reportTurnFailure(chatKey, reason);
+    } finally {
+      this.memory.clearComputerUseGrant(chatKey);
+    }
+  }
+
+  _reportTurnFailure(chatKey, reason, traceId = null) {
+    this.lastTurnFailure = { reason, atMs: Date.now(), traceId };
+    const summary = '[' + chatKey + '] 回合未正常结束 (' + reason + ')';
+    this.logger(summary);
+    this.controlServer.publishEvent('turn_error', summary, this.lastTurnFailure);
+  }
+
+  async _runWake(chatKey, wakeCtx) {
+    if (!isChatAllowed(this.config, chatKey)) return;
     const personaText = loadPersonaText(this.config._meta.personaPath);
     const recentMessages = this.memory.getRecentMessages(chatKey, {
       limit: Number(this.config.memory?.workingWindowMessages) || 14,
     });
+    const important = wakeCtx.batch.filter((m) => !m.isSelf && m.seq && (m.atSelf || m.replyToMsgId || chatKey.startsWith('private:')));
+    const priority = important.slice(-3);
+    const ownerAt = important.findLast((m) => m.atSelf && String(m.userId) === String(this.config.ownerQQ));
+    if (ownerAt && !priority.includes(ownerAt)) priority.unshift(ownerAt);
+    for (const m of priority) {
+      if (!recentMessages.some((r) => r.seq === m.seq)) recentMessages.push(m);
+    }
+    if (priority.length) recentMessages.sort((a, b) => a.seq - b.seq);
     const cuaAuth = this._evaluateComputerUseEligibility(chatKey, wakeCtx);
     const cuaHint = cuaAuth.allowed
       ? (cuaAuth.mode === 'owner_dm'
@@ -543,30 +581,28 @@ export class QqBotGateway {
       }
     };
 
-    try {
-      const res = await this.runtime.runChatTurn({
-        chatKey,
-        botSelfId: this.selfInfo.userId,
-        personaText,
-        recentMessages,
-        triggerSummary,
-        computerUseAuthorized: cuaAuth.allowed,
-        onSubagentWait,
-        nowMs: wakeCtx.wakeMs,
-      });
-      const summary = `[${chatKey}] 回合完成 (reused=${res.reusedEpisode} turn=#${res.turnIndex || 1} deltaTok=${res.deltaTokensEst ?? res.frameTokensEst ?? 0} cacheTok=${res.cachedPrefixTokensEst ?? 0})`;
-      this.logger(summary);
-      this.controlServer.publishEvent('turn_done', summary, { traceId: res.traceId });
-      if (this.config.runtime?.mode === 'antigravity' && res.usedProfile === false && (res.sentCount ?? 0) === 0) {
-        const pluginWarn = `[${chatKey}] Antigravity 尚未启用 QQ Agent 插件（会话未挂载 qq_send 工具，消息无法发回 QQ）— 请在 Antigravity -> Plugins -> Installed 中开启 QQ Agent (Memory-First)！`;
-        this.logger(`[WARN] ${pluginWarn}`);
-        this.controlServer.publishEvent('plugin_not_enabled', pluginWarn, { chatKey, conversationId: res.conversationId });
-      }
-    } catch (err) {
-      this.logger(`Turn failed (${chatKey}): ${err?.message ?? err}`);
-      this.controlServer.publishEvent('turn_error', `[${chatKey}] 回合出错: ${err?.message ?? err}`);
-    } finally {
-      this.memory.clearComputerUseGrant(chatKey);
+    const res = await this.runtime.runChatTurn({
+      chatKey,
+      botSelfId: this.selfInfo.userId,
+      personaText,
+      recentMessages,
+      prioritySeqs: priority.map((m) => m.seq),
+      triggerSummary,
+      computerUseAuthorized: cuaAuth.allowed,
+      onSubagentWait,
+      nowMs: wakeCtx.wakeMs,
+    });
+    if (!res.ok || res.waitRes?.completed === false) {
+      return this._reportTurnFailure(chatKey, res.error || res.waitRes?.state || 'RUNTIME_ERROR', res.traceId);
+    }
+    this.lastTurnSuccessMs = Date.now();
+    const summary = `[${chatKey}] 回合完成 (reused=${res.reusedEpisode} turn=#${res.turnIndex || 1} deltaTok=${res.deltaTokensEst ?? res.frameTokensEst ?? 0} cacheTok=${res.cachedPrefixTokensEst ?? 0})`;
+    this.logger(summary);
+    this.controlServer.publishEvent('turn_done', summary, { traceId: res.traceId });
+    if (this.config.runtime?.mode === 'antigravity' && res.usedProfile === false && (res.sentCount ?? 0) === 0) {
+      const pluginWarn = `[${chatKey}] Antigravity 尚未启用 QQ Agent 插件（会话未挂载 qq_send 工具，消息无法发回 QQ）— 请在 Antigravity -> Plugins -> Installed 中开启 QQ Agent (Memory-First)！`;
+      this.logger(`[WARN] ${pluginWarn}`);
+      this.controlServer.publishEvent('plugin_not_enabled', pluginWarn, { chatKey, conversationId: res.conversationId });
     }
   }
 
@@ -618,10 +654,7 @@ export class QqBotGateway {
   }
 
   _sharedGroupsForChat(chatKey) {
-    const ck = String(chatKey ?? '').trim();
-    if (!ck.startsWith('private:') || typeof this.memory.resolveSharedGroupsForUser !== 'function') return [];
-    const uid = ck.slice('private:'.length);
-    return this.memory.resolveSharedGroupsForUser(uid, this.config.allow?.groups || [], { ownerQQ: this.config.ownerQQ });
+    return sharedGroupsForChat(this.memory, this.config, String(chatKey ?? '').trim());
   }
 
   async handleMcpImage(args) {
@@ -1050,7 +1083,7 @@ export class QqBotGateway {
     const results = [];
     for (const target of targets) {
       const ck = target.chatKey;
-      if (this.consolidatingChats.has(ck)) continue;
+      if (!isChatAllowed(this.config, ck) || this.consolidatingChats.has(ck)) continue;
       if (
         !force &&
         !explicitChatKey &&
@@ -1060,12 +1093,22 @@ export class QqBotGateway {
       }
       this.consolidatingChats.add(ck);
       try {
-        const batch = this.memory.getUnconsolidatedMessages(ck, Number(consCfg.maxBatchMessages) || 40);
+        const batch = selectConsolidationBatch(
+          this.memory.getUnconsolidatedMessages(ck, Number(consCfg.maxBatchMessages) || 40)
+        );
         if (batch.length === 0) continue;
 
+        // A tail of only bot messages has no first-hand evidence to extract.
+        if (!batch.some((m) => !m.isSelf)) {
+          const throughSeq = batch.at(-1).seq;
+          this.memory.markMessagesConsolidated(ck, throughSeq);
+          this.deferredBatches.delete(ck);
+          results.push({ chatKey: ck, mode: 'self_only', processed: batch.length, throughSeq });
+          continue;
+        }
         if (consCfg.useLlm && typeof this.runtime.runConsolidationTurn === 'function') {
           const speakerIds = [...new Set(batch.filter((m) => !m.isSelf).map((m) => m.userId))];
-          const existingFacts = this.memory.listValidFacts(ck, { limit: 20 });
+          const existingFacts = selectConsolidationFacts(this.memory, ck, batch);
           const groupCore = this.memory.getCoreBlock(ck, 'group_core');
           const speakerCards = this.memory.getActiveSpeakerCards(ck, speakerIds);
           const built = buildConsolidationPrompt({
@@ -1075,27 +1118,49 @@ export class QqBotGateway {
             groupCore,
             speakerCards,
             budgets: this.memory.budgets,
+            toolPrefix: this.config.runtime?.mode === 'antigravity' ? 'mcp_qq-agent_qq-hub_' : '',
           });
+          let llmRes;
           try {
-            const llmRes = await this.runtime.runConsolidationTurn({
+            llmRes = await this.runtime.runConsolidationTurn({
               chatKey: ck,
               prompt: built.prompt,
               tokensEst: built.tokensEst,
             });
-            if (llmRes.ok) {
-              this.memory.markMessagesConsolidated(ck, built.throughSeq);
-              results.push({ chatKey: ck, mode: 'llm', processed: batch.length, throughSeq: built.throughSeq });
-              this.controlServer.publishEvent('consolidate_done', `[${ck}] 睡眠整理完成 (${batch.length} 条, LLM)`);
-              continue;
-            }
-          } catch (err) {
-            this.logger(`LLM consolidation failed for ${ck} (${err?.message ?? err}); falling back to heuristic.`);
+          } catch {
+            llmRes = { ok: false };
           }
+          if (llmRes?.ok) {
+            this.deferredBatches.delete(ck);
+            this.memory.markMessagesConsolidated(ck, built.throughSeq);
+            results.push({ chatKey: ck, mode: 'llm', processed: batch.length, throughSeq: built.throughSeq });
+            this.controlServer.publishEvent('consolidate_done', `[${ck}] 睡眠整理完成 (${batch.length} 条, LLM)`);
+            continue;
+          }
+          // A timeout can follow successful, non-idempotent tool calls.
+          // Preserve the trace for review without replaying the writes.
+          if (llmRes?.confirmedMutations || llmRes?.pendingMutations) {
+            this.deferredBatches.delete(ck);
+            this.memory.markMessagesConsolidated(ck, built.throughSeq);
+            results.push({
+              chatKey: ck, mode: 'partial', processed: batch.length, throughSeq: built.throughSeq,
+              confirmedMutations: llmRes.confirmedMutations || 0, pendingMutations: llmRes.pendingMutations || 0,
+            });
+            this.controlServer.publishEvent('consolidate_partial', '[' + ck + '] 整理中断，已有写入或待确认回执，保留记录供复核');
+            continue;
+          }
+          // Retry untouched batches once on the next idle tick.
+          if (!force && this.deferredBatches.get(ck) !== batch[0].seq) {
+            this.deferredBatches.set(ck, batch[0].seq);
+            this.controlServer.publishEvent('consolidate_deferred', '[' + ck + '] 本轮整理失败，保留原消息等待下次空闲重试');
+            results.push({ chatKey: ck, mode: 'deferred', processed: 0 });
+            continue;
+          }
+          this.logger('[Consolidation] Model incomplete, using local fallback for original batch.');
         }
 
-        const heur = runHeuristicConsolidation(this.memory, ck, {
-          maxBatchMessages: Number(consCfg.maxBatchMessages) || 40,
-        });
+        this.deferredBatches.delete(ck);
+        const heur = runHeuristicConsolidation(this.memory, ck, { messages: batch });
         results.push({ chatKey: ck, ...heur });
         this.controlServer.publishEvent('consolidate_done', `[${ck}] 睡眠整理完成 (${heur.processed} 条, Heuristic)`);
       } finally {
@@ -1112,33 +1177,35 @@ export class QqBotGateway {
     const execCheck = async () => {
       const checks = [];
       const healedActions = [];
-      const shouldProbeNtqq = probeNtqq !== null ? Boolean(probeNtqq) : Boolean(this.controlEndpoint);
       const ntqqCfg = this.config.onebot?.nativeNtqq || {};
+      const shouldProbeNtqq = probeNtqq !== null ? Boolean(probeNtqq)
+        : Boolean(this.controlEndpoint && ntqqCfg.enabled !== false && process.platform === 'darwin' && this.transportMode !== 'forward-ws');
       const ntqqBase = `http://${ntqqCfg.controlHost || '127.0.0.1'}:${Number(ntqqCfg.controlPort) || 3191}`;
       let ntSnap = null;
+      let ntProbeFailed = false;
+      let daemonOffline = false;
+      const fetchNt = async (subPath, method = 'GET', payload = {}) => {
+        const r = await this.fetchNtqq(ntqqBase + subPath, {
+          method,
+          headers: {
+            'x-qq-control-token': this.controlToken,
+            ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(method === 'POST' ? { body: JSON.stringify({ ...payload, autoHeal }) } : {}),
+          signal: AbortSignal.timeout(subPath.endsWith('/selfcheck') ? 8200 : 4500),
+        });
+        return r.ok ? r.json() : null;
+      };
 
       // 1. Native NTQQ Kernel & Tencent MSF Session
       if (shouldProbeNtqq) {
-        const fetchNt = async (subPath, method = 'GET') => {
-          const r = await fetch(`${ntqqBase}${subPath}`, {
-            method,
-            headers: {
-              'x-qq-control-token': this.controlToken,
-              ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
-            },
-            ...(method === 'POST' ? { body: '{}' } : {}),
-            signal: AbortSignal.timeout(4500),
-          });
-          return r.ok ? await r.json() : null;
-        };
-
         try {
           ntSnap = await fetchNt('/api/ntqq/status');
-        } catch {
-          ntSnap = null;
+        } catch (err) {
+          daemonOffline = err?.cause?.code === 'ECONNREFUSED' || err?.code === 'ECONNREFUSED';
         }
 
-        if (!ntSnap && autoHeal && process.platform === 'darwin') {
+        if (daemonOffline && autoHeal && process.platform === 'darwin') {
           try {
             const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'qq', 'native-ntqq', 'daemon.mjs');
             if (fs.existsSync(daemonScript)) {
@@ -1148,6 +1215,7 @@ export class QqBotGateway {
                 stdio: 'ignore',
                 env: { ...process.env, QQ_BOT_CONFIG: this.config._meta?.configPath || '' },
               });
+              child.on('error', () => this.logger('[SelfCheck] NTQQ daemon spawn failed'));
               child.unref?.();
               for (let i = 0; i < 8; i += 1) {
                 await new Promise((r) => setTimeout(r, 250));
@@ -1160,30 +1228,43 @@ export class QqBotGateway {
                 healedActions.push('已自动启动本地无头 NTQQ 守护进程 (:3191)');
               }
             }
-          } catch {}
+          } catch {
+            this.logger('[SelfCheck] NTQQ daemon recovery failed');
+          }
         }
 
         if (ntSnap) {
-          if (ntSnap.state === 'stopped' && Array.isArray(ntSnap.quickLoginAccounts) && ntSnap.quickLoginAccounts.length > 0 && autoHeal) {
+          if (ntSnap.state === 'stopped' && !ntSnap.manualStop && Array.isArray(ntSnap.quickLoginAccounts) && ntSnap.quickLoginAccounts.length > 0 && autoHeal) {
             try {
               const started = await fetchNt('/api/ntqq/start', 'POST');
-              if (started) ntSnap = started;
-              healedActions.push('检测到无头 QQ 内核停止，已自动唤醒并尝试免扫码快速登录');
+              if (started?.ok) {
+                ntSnap = started;
+                healedActions.push('检测到无头 QQ 内核停止，已自动唤醒并尝试免扫码快速登录');
+              }
             } catch {}
           } else if ((ntSnap.state === 'qr_expired' || ntSnap.state === 'kicked') && autoHeal && trigger === 'manual') {
             try {
               const qrSnap = await fetchNt('/api/ntqq/qrcode', 'POST');
-              if (qrSnap) ntSnap = qrSnap;
-              healedActions.push('检测到 QQ 登录态已过期/失效，已自动生成最新登录二维码');
+              if (qrSnap?.ok) {
+                ntSnap = qrSnap;
+                healedActions.push('检测到 QQ 登录态已过期/失效，已请求更新登录二维码');
+              }
             } catch {}
           } else if (ntSnap.state === 'online' && trigger === 'manual') {
             try {
               const watchdogRes = await fetchNt('/api/ntqq/selfcheck', 'POST');
               if (watchdogRes?.status) ntSnap = watchdogRes.status;
-            } catch {}
+              ntProbeFailed = !watchdogRes?.ok || watchdogRes?.actions?.includes('worker_ipc_ping_timeout');
+            } catch { ntProbeFailed = true; }
           }
 
-          if (ntSnap.state === 'online' && ntSnap.msfOnline !== false && !ntSnap.kickedOffline) {
+          const staleProbe = ntSnap.lastSelfCheckAtMs > 0 && Date.now() - ntSnap.lastSelfCheckAtMs > 210_000;
+          if (ntSnap.state === 'online' && (ntProbeFailed || staleProbe || ntSnap.lastSelfCheckOk === false || ntSnap.running === false)) {
+            checks.push({
+              id: 'ntqq_kernel', title: 'QQ 无头协议内核 & MSF 会话', status: 'error',
+              detail: staleProbe ? 'NTQQ 主动探活超过 210 秒未更新' : 'NTQQ 内核或会话探活失败，请检查守护进程',
+            });
+          } else if (ntSnap.state === 'online' && ntSnap.msfOnline === true && !ntSnap.kickedOffline) {
             checks.push({
               id: 'ntqq_kernel',
               title: 'QQ 无头协议内核 & MSF 会话',
@@ -1239,12 +1320,7 @@ export class QqBotGateway {
       let wsConnected = Boolean(this.reverseWs?.connected || this.onebotWs?.connected);
       if (!wsConnected && ntSnap?.state === 'online' && autoHeal && shouldProbeNtqq) {
         try {
-          await fetch(`${ntqqBase}/api/ntqq/selfcheck`, {
-            method: 'POST',
-            headers: { 'x-qq-control-token': this.controlToken, 'content-type': 'application/json' },
-            body: '{}',
-            signal: AbortSignal.timeout(4000),
-          });
+          await fetchNt('/api/ntqq/selfcheck', 'POST', { reconnectWs: true });
           await new Promise((r) => setTimeout(r, 600));
           wsConnected = Boolean(this.reverseWs?.connected || this.onebotWs?.connected);
           if (wsConnected) {
@@ -1258,7 +1334,9 @@ export class QqBotGateway {
         try {
           const obStatus = await this.onebotHttp.call('get_status', {}, { timeoutMs: 2500 });
           const latencyMs = Date.now() - t0;
-          const protocolGood = obStatus?.online !== false && obStatus?.good !== false;
+          this._bridgeFailures = 0;
+          const protocolGood = (obStatus?.online === true || obStatus?.good === true)
+            && obStatus?.online !== false && obStatus?.good !== false;
           checks.push({
             id: 'onebot_bridge',
             title: '反向 WS 双向指令通路',
@@ -1269,6 +1347,16 @@ export class QqBotGateway {
               : `反向 WS 已连，但协议端回报未在线 (online=${String(obStatus?.online)})`,
           });
         } catch (err) {
+          this._bridgeFailures++;
+          if (autoHeal && this._bridgeFailures >= 2 && ntSnap?.state === 'online' && !ntProbeFailed && this.reverseWs.connected) {
+            try {
+              const repaired = await fetchNt('/api/ntqq/selfcheck', 'POST', { reconnectWs: true });
+              if (repaired?.actions?.includes('triggered_reverse_ws_reconnect')) {
+                this._bridgeFailures = 0;
+                healedActions.push('连续两次 OneBot 探活失败，已请求重新连接反向 WebSocket');
+              }
+            } catch {}
+          }
           checks.push({
             id: 'onebot_bridge',
             title: '反向 WS 双向指令通路',
@@ -1283,7 +1371,7 @@ export class QqBotGateway {
           title: '反向 WS 双向指令通路',
           status: waitingLogin ? 'warn' : 'error',
           detail: waitingLogin
-            ? '等待 QQ 扫码登录完成后自动建立反向 WS'
+            ? '等待 QQ 会话恢复后自动建立反向 WS'
             : 'OneBot 反向 WebSocket 未连接',
         });
       }
@@ -1297,14 +1385,26 @@ export class QqBotGateway {
           this.runtime?._hasCustomExec ||
           (typeof this.runtime?.runChatTurn === 'function' && !('lsAddress' in (this.runtime || {})))
         );
-        checks.push({
-          id: 'ai_runtime',
-          title: 'Antigravity 模型推理引擎',
-          status: hasLs ? 'ok' : 'error',
-          detail: hasLs
-            ? `语言服务连接就绪 (模型: ${this.config.runtime?.model || 'default'})`
-            : '缺少 ANTIGRAVITY_LS_ADDRESS（Gateway 必须在 Antigravity 内启动才能调用模型回复）',
-        });
+        let status = hasLs ? 'ok' : 'error';
+        let detail = hasLs ? '语言服务已配置，暂无可探测会话'
+          : '缺少 ANTIGRAVITY_LS_ADDRESS（Gateway 必须在 Antigravity 内启动才能调用模型回复）';
+        if (hasLs && typeof this.runtime.probeReadiness === 'function') {
+          let probe;
+          try { probe = await this.runtime.probeReadiness(); } catch { probe = { ok: false }; }
+          if (probe.ok === true) {
+            detail = 'Antigravity 会话状态查询正常 (模型: ' + this.config.runtime.model + ')';
+          } else if (probe.ok === false) {
+            status = 'warn';
+            detail = 'Antigravity 会话探活失败，无法确认模型服务就绪';
+          }
+        }
+        const recentFailure = this.lastTurnFailure?.atMs > this.lastTurnSuccessMs
+          && Date.now() - this.lastTurnFailure.atMs < 300_000;
+        if (hasLs && recentFailure) {
+          status = 'warn';
+          detail += '，最近一轮异常 (' + this.lastTurnFailure.reason + ')';
+        }
+        checks.push({ id: 'ai_runtime', title: 'Antigravity 模型推理引擎', status, detail });
       } else {
         const dCfg = this.config.runtime?.directLlm || {};
         const hasKey = Boolean(dCfg.apiKeyEnv && process.env[dCfg.apiKeyEnv]);
@@ -1325,7 +1425,7 @@ export class QqBotGateway {
           id: 'memory_db',
           title: 'SQLite 四层记忆存储',
           status: 'ok',
-          detail: `读写正常 (累计归档 ${Number(row?.cnt ?? 0)} 条消息)`,
+          detail: `SQLite 查询正常 (累计归档 ${Number(row?.cnt ?? 0)} 条消息)`,
         });
       } catch (err) {
         checks.push({
@@ -1338,6 +1438,13 @@ export class QqBotGateway {
 
       // 5. Router Policy (Mute / Whitelist / Invalid Group IDs)
       const routerSnap = this.router.snapshot();
+      const { normal, direct } = routerSnap.wakeBudget;
+      const sendBudget = this.onebotHttp.sendBudget?.();
+      const sendWait = Math.max(sendBudget?.minute?.retryAfterMs || 0, sendBudget?.hour?.retryAfterMs || 0);
+      const overdue = Object.values(routerSnap.chats).find((c) =>
+        c.inFlightMs > (Number(this.config.runtime?.turnTimeoutMs) || 180_000) + 5000 ||
+        (!c.inFlight && c.queuedMs > (Number(this.config.social?.debounceMaxWaitMs) || 18_000) +
+          (Number(this.config.social?.rateLimit?.minWakeIntervalMs) || 2500) + 5000));
       const ownerQQ = String(this.config.ownerQQ || '').trim();
       const rawGroups = (this.config.allow?.groups || []).map((g) => String(g || '').trim()).filter(Boolean);
       const validGroups = rawGroups.filter((g) => /^\d{5,}$/.test(g));
@@ -1351,6 +1458,21 @@ export class QqBotGateway {
           status: 'warn',
           detail: '当前已开启全局静音，解除静音前不会自动回复消息',
         });
+      } else if (overdue) {
+        checks.push({
+          id: 'router_policy', title: '回复路由与白名单策略', status: 'warn',
+          detail: '存在超时回合或积压消息，已等待 ' + Math.round(Math.max(overdue.inFlightMs, overdue.queuedMs) / 1000) + ' 秒',
+        });
+      } else if (normal.retryAfterMs || sendWait) {
+        const messages = [];
+        if (normal.retryAfterMs) {
+          messages.push('普通唤醒已达 ' + normal.limit + ' 次/小时，约 ' + Math.ceil(normal.retryAfterMs / 1000) + ' 秒后恢复');
+          messages.push(direct.retryAfterMs
+            ? '直接点名和私聊约 ' + Math.ceil(direct.retryAfterMs / 1000) + ' 秒后恢复'
+            : '直接点名和私聊还可唤醒 ' + direct.remaining + ' 次');
+        }
+        if (sendWait) messages.push('发送已限流，约 ' + Math.ceil(sendWait / 1000) + ' 秒后恢复');
+        checks.push({ id: 'router_policy', title: '回复路由与白名单策略', status: 'warn', detail: messages.join('，') });
       } else if (!ownerQQ && validGroups.length === 0 && validPrivates.length === 0 && !this.config.allowAllWhenEmpty) {
         checks.push({
           id: 'router_policy',
@@ -1381,7 +1503,7 @@ export class QqBotGateway {
 
       const failing = checks.filter((c) => c.status !== 'ok');
       const summary = overall === 'healthy'
-        ? '全链路 5 项自检全部通过，随时可正常收发与回复'
+        ? '5 项本地检查通过，未发送测试消息'
         : failing.map((c) => `[${c.title}] ${c.detail}`).join('；');
 
       const prevOverall = this.lastSelfCheck?.overall || null;
@@ -1452,6 +1574,8 @@ export class QqBotGateway {
         maxEpisodeTurns: this.config.runtime.maxEpisodeTurns,
         toolSchemaTokensEst: this.mcpBundle.schemaTokensEst,
         profileStats: this.runtime?.profileStats || null,
+        lastTurnFailure: this.lastTurnFailure,
+        lastTurnSuccessMs: this.lastTurnSuccessMs,
         keepDisplayAwake: this.config.runtime?.keepDisplayAwake === true,
         keepAwakeActive: Boolean(this.keepAwakeProc && !this.keepAwakeProc.killed && this.keepAwakeProc.exitCode === null),
       },
@@ -1459,7 +1583,7 @@ export class QqBotGateway {
       activeChatKey: chatKey || [...known][0] || null,
       recentEvents: (this.controlServer?.recentEvents || []).slice(-35),
       selfCheck: this.lastSelfCheck,
-      router: this.router.snapshot(),
+      router: { ...this.router.snapshot(), sendBudget: this.onebotHttp.sendBudget?.() },
       memory: this.memory.getStats(chatKey),
       control: this.controlEndpoint,
     };
@@ -1505,7 +1629,7 @@ export class QqBotGateway {
         }
       } catch {}
       this.logger(
-        `Management WebUI listening: http://${this.controlEndpoint.host}:${this.controlEndpoint.port}/?token=${this.controlToken}`
+        `Management WebUI listening: http://${this.controlEndpoint.host}:${this.controlEndpoint.port}/`
       );
     }
     this._started = true;

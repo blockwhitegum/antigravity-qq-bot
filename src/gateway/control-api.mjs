@@ -10,7 +10,7 @@ import {
   readPersonaBackup,
   savePersonaWithBackup,
 } from '../config.mjs';
-import { buildEpisodeFrame } from '../memory/prompt-packer.mjs';
+import { resolveChatFrame, packChatTurn, sharedGroupsForChat } from '../memory/chat-context.mjs';
 import { parsePromptSections } from '../runtime/transcript-reader.mjs';
 import { renderManagementWebUi } from './webui.mjs';
 
@@ -215,8 +215,8 @@ export class ControlApiServer {
           let proxyRes;
           try {
             proxyRes = await callDaemon();
-          } catch {
-            if (process.platform === 'darwin') {
+          } catch (err) {
+            if (process.platform === 'darwin' && err?.cause?.code === 'ECONNREFUSED') {
               const daemonScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'qq', 'native-ntqq', 'daemon.mjs');
               if (fs.existsSync(daemonScript)) {
                 const nodeBin = fs.existsSync('/opt/homebrew/bin/node') ? '/opt/homebrew/bin/node' : process.execPath;
@@ -225,6 +225,7 @@ export class ControlApiServer {
                   stdio: 'ignore',
                   env: { ...process.env, QQ_BOT_CONFIG: this.gateway.config._meta.configPath },
                 });
+                child.on('error', () => this.gateway.logger('[NTQQ] Daemon spawn failed'));
                 child.unref();
                 for (let i = 0; i < 12; i += 1) {
                   await new Promise((r) => setTimeout(r, 250));
@@ -379,52 +380,16 @@ export class ControlApiServer {
             limit: Number(this.gateway.config.memory?.workingWindowMessages) || 14,
           });
           if (!body.persist && mockMsg.content) recent.push(mockMsg);
-          const activeSpeakers = [...new Set(recent.filter((m) => !m.isSelf).map((m) => m.userId))];
-          const dmTargetId = chatKey.startsWith('private:') ? chatKey.slice('private:'.length) : '';
-          const sharedGroups = dmTargetId && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
-            ? this.gateway.memory.resolveSharedGroupsForUser(dmTargetId, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
-            : [];
-          const sharedGroupCores = chatKey.startsWith('private:')
-            ? sharedGroups.slice(0, 2).map((grpKey) => ({
-                chatKey: grpKey,
-                content: String(this.gateway.memory.getCoreBlock(grpKey, 'group_core').content || '').trim(),
-              })).filter((g) => g.content)
-            : [];
-          const sharedGroupFiles = chatKey.startsWith('private:') && sharedGroups.length > 0 && typeof this.gateway.memory.getRecentMediaIndex === 'function'
-            ? this.gateway.memory.getRecentMediaIndex(sharedGroups, { types: ['file'], limit: 5 })
-            : [];
-          const autoRecalls = this.gateway.memory.autoRecallForWindow(chatKey, recent, { extraScopes: sharedGroups, nowMs });
-          const ownerId = String(this.gateway.config.ownerQQ || '').trim();
-          const denyPrivate = this.gateway.config.deny?.private || [];
-          const denyUsers = this.gateway.config.deny?.users || [];
-          const allowedDmUsers = [
-            ...new Set([
-              ...(this.gateway.config.allow?.private || []),
-              ...(ownerId && !denyPrivate.includes(ownerId) ? [ownerId] : []),
-            ]),
-          ].filter((u) => !denyUsers.includes(u));
-          const frame = buildEpisodeFrame({
+          const { memory, config } = this.gateway;
+          const info = resolveChatFrame(memory, config, {
             chatKey,
             botSelfId: this.gateway.selfInfo.userId || 'bot',
-            personaText: loadPersonaText(this.gateway.config._meta.personaPath),
-            groupCore: this.gateway.memory.getCoreBlock(chatKey, 'group_core').content,
-            sharedGroups,
-            sharedGroupCores,
-            sharedGroupFiles,
-            workingNotes: this.gateway.memory.getCoreBlock(chatKey, 'working_notes').content,
-            speakerCards: this.gateway.memory.getActiveSpeakerCards(chatKey, activeSpeakers),
-            affinities: this.gateway.memory.getAffinitiesForUsers([...new Set([...activeSpeakers, ...(dmTargetId ? [dmTargetId] : [])])]),
-            allowedDmUsers,
-            autoRecalls,
-            slangMatches: this.gateway.memory.matchSlangInText(
-              chatKey.startsWith('private:') && sharedGroups.length > 0 ? [chatKey, ...sharedGroups] : chatKey,
-              recent.map((m) => m.content).join(' '),
-              4
-            ),
-            recentMessages: recent,
-            triggerSummary: 'Dry-Run Simulator Preview',
-            nowMs,
+            personaText: loadPersonaText(config._meta.personaPath),
           });
+          const { text, chars, tokensEst, autoRecalls } = packChatTurn(memory, config, info, {
+            recentMessages: recent, triggerSummary: 'Dry-Run Simulator Preview', nowMs,
+          });
+          const frame = { text, chars, tokensEst };
           return sendJson(res, 200, {
             ok: true,
             frame,
@@ -437,10 +402,7 @@ export class ControlApiServer {
         if (req.method === 'POST' && url.pathname === '/api/memory/recall') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const ck = this._resolveEffectiveChatKey(body.chat_key || body.chatKey);
-          const dmUid = ck.startsWith('private:') ? ck.slice('private:'.length) : '';
-          const extraScopes = dmUid && typeof this.gateway.memory.resolveSharedGroupsForUser === 'function'
-            ? this.gateway.memory.resolveSharedGroupsForUser(dmUid, this.gateway.config.allow?.groups || [], { ownerQQ: this.gateway.config.ownerQQ })
-            : [];
+          const extraScopes = sharedGroupsForChat(this.gateway.memory, this.gateway.config, ck);
           const resData = this.gateway.memory.recall({
             chatKey: ck,
             extraScopes,
