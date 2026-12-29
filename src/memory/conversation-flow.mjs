@@ -18,11 +18,14 @@ export function focusConversation(memory, chatKey, {
   let firstSeq = human[0].seq;
   for (const seq of wanted) firstSeq = Math.min(firstSeq, seq);
   const pins = new Set(prioritySeqs);
-  const focus = new Set(human.filter((m) => pins.has(m.seq)).slice(-4));
+  // The line budget can retain four mentions plus a final clarification.
+  // Reserve both ends before filling the four compact references.
+  const latest = human.at(-1);
+  const pinned = human.filter((m) => m !== latest && pins.has(m.seq));
+  const focus = new Set([latest, ...pinned.slice(0, 1), ...pinned.slice(-2)]);
   for (let i = human.length - 1; i >= 0 && focus.size < 4; i--) focus.add(human[i]);
   const tail = human.filter((m) => focus.has(m));
   const interveningReply = messages.some((m) => m.isSelf && m.seq > firstSeq);
-  const latest = human.at(-1);
   const quoted = latest.replyToMsgId && recentMessages.findLast((m) =>
     m.seq < latest.seq && m.msgId && String(m.msgId) === String(latest.replyToMsgId));
   const hints = [];

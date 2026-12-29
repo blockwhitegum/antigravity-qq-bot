@@ -208,3 +208,36 @@ test('Nighttime deltas carry the conversation through a speaker switch and a quo
   const reply = add('@ME 还行', 1, { replyToMsgId: other.msgId });
   assert.doesNotMatch(pack([reply], { cursor: delivered }).text, /另起寒暄|已问过作息/);
 });
+
+test('Four pinned lines cannot displace the final clarification from a compact focus list', (t) => {
+  const { add, pack } = fixture(t);
+  const a = add('@ME 第一问', 16);
+  const questions = Array.from({ length: 3 }, (_, i) => add('问题' + i, 14 - i, { userId: peer }));
+  const b = add('最后补充', 5);
+  const batch = [a, ...questions, b];
+  const p = pack(batch, { prioritySeqs: batch.slice(0, 4).map((m) => m.seq) });
+  const refs = p.text.match(/本轮接([#、\d]+)/)[1].split('、');
+  assert.deepEqual(refs, [a, questions[1], questions[2], b].map((m) => '#' + m.seq));
+});
+
+test('Peer replies appended during debounce stay in context without taking over the conversation', async (t) => {
+  const { config, memory, add } = fixture(t);
+  let turn;
+  const gw = new QqBotGateway({ config, memoryEngine: memory, logger: () => {}, runtimeAdapter: {
+    runChatTurn: async (ctx) => { turn = ctx; return { ok: true }; },
+  } });
+  t.after(() => gw.router.stopAll());
+  const ask = add('@ME 手工课还有位置吗', 5, { atSelf: true, msgId: 'ask' });
+  const continuation = add('我想报名', 4);
+  const quote = add('咖啡喝了吗', 3, { userId: peer, replyToMsgId: ask.msgId });
+  const at = add('@u100000002 还有甜点', 2, { atUserIds: [peer] });
+  memory.upsertFact({ scope: group, entityId: peer, content: '咖啡配甜点' });
+  for (const m of [ask, continuation, quote, at]) assert.ok(gw.router.handleIncomingMessage(m).accepted);
+  await gw.router._flushWake(group);
+  assert.deepEqual(turn.incomingSeqs, [ask.seq, continuation.seq]);
+  assert.ok(turn.prioritySeqs.includes(continuation.seq));
+  const p = packChatTurn(memory, config, resolveChatFrame(memory, config, { chatKey: group }), turn);
+  assert.deepEqual(p.autoRecalls, []);
+  assert.match(p.text, /咖啡喝了吗[\s\S]*还有甜点/);
+  assert.deepEqual(p.text.match(/本轮接([#、\d]+)/)[1].split('、'), ['#' + ask.seq, '#' + continuation.seq]);
+});

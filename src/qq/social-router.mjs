@@ -318,7 +318,12 @@ export class SocialRouter {
     if (st.pendingBuffer.length === 0) {
       st.firstPendingMs = nowMs;
     }
-    st.pendingBuffer.push({ ...evt, wakeReason: decision.shouldWake ? decision.reason : null });
+    // A reply to a peer can land inside another user's debounce window.
+    // Keep it in the timeline, without asking the model to answer it.
+    st.pendingBuffer.push({
+      ...evt, wakeReason: decision.shouldWake ? decision.reason : null,
+      addressedToPeer: decision.reason === 'directed_at_other',
+    });
     if (decision.shouldWake) st.pendingReasons.add(decision.reason);
 
     const elapsed = nowMs - st.firstPendingMs;

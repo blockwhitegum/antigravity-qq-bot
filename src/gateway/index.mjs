@@ -524,7 +524,7 @@ export class QqBotGateway {
     });
     // The last archived message can be our own reply to the previous wake.
     // Preserve the actual incoming batch across both model runtimes.
-    const incoming = wakeCtx.batch.filter((m) => !m.isSelf && Number.isSafeInteger(m.seq) && m.seq > 0 &&
+    const incoming = wakeCtx.batch.filter((m) => !m.isSelf && !m.addressedToPeer && Number.isSafeInteger(m.seq) && m.seq > 0 &&
       (!m.chatKey || m.chatKey === chatKey) && !isUserDenied(this.config, m.userId));
     const important = incoming.filter((m) => m.atSelf || m.replyToMsgId || chatKey.startsWith('private:'));
     const priority = important.slice(-3);
