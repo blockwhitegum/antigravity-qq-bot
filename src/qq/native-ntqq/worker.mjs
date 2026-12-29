@@ -56,7 +56,7 @@ function pin(obj) {
 
 function ipcSend(msg) {
   if (typeof process.send === 'function' && process.connected) {
-    try { process.send(msg); } catch {}
+    try { process.send(msg, () => {}); } catch {}
   }
 }
 
@@ -220,7 +220,7 @@ function handleKickedOffline(rawInfo, source = 'kernel') {
   const title = safeStr(info.tipsTitle || '').trim();
   const desc = safeStr(info.tipsDesc || info.errMsg || info.msg || '').trim();
   const reason = [title, desc].filter(Boolean).join('：') || 'QQ 登录态已失效或已在其他设备登录，请重新扫码登录';
-  emitLog('warn', `Account kicked/invalidated (${source}): ${reason} raw=${JSON.stringify(rawInfo || {}).slice(0, 260)}`);
+  emitLog('warn', `Account kicked/invalidated (${source}): ${reason}`);
   clearMsfRecoveryTimer();
   clearQuickLoginTimer();
   kickedOffline = true;
@@ -307,7 +307,7 @@ function triggerQuickLogin(uin, { fallbackToQrMs = 6500 } = {}) {
     const r = loginSvc.quickLoginWithUin(cleanUin);
     if (r && typeof r.then === 'function') {
       r.then((res) => {
-        emitLog('info', `quickLoginWithUin result: ${JSON.stringify(res || {})}`);
+        emitLog('info', `quickLoginWithUin result: ${Number(res?.result)}`);
         if (res && res.result !== undefined && Number(res.result) !== 0) {
           clearQuickLoginTimer();
           lastError = safeStr(res.loginErrorInfo?.errMsg || `快速登录失败(${res.result})，正在切换为扫码登录`);
@@ -1439,7 +1439,7 @@ async function stageImageForNtSend(srcPath, { useDelExif = false } = {}) {
   if (useDelExif && msgSvc && typeof msgSvc.copyFileWithDelExifInfo === 'function') {
     try {
       const cpRes = await msgSvc.copyFileWithDelExifInfo(srcPath, 0);
-      emitLog('info', `[PicSend] copyFileWithDelExifInfo -> ${JSON.stringify(cpRes || {}).slice(0, 260)}`);
+      emitLog('info', `[PicSend] copyFileWithDelExifInfo completed`);
       const candidatePath = normalizeNtRichMediaPath(cpRes?.newPicPath || cpRes?.filePath || '');
       if (candidatePath && fs.existsSync(candidatePath) && fs.statSync(candidatePath).size > 0) {
         workingSrc = candidatePath;
@@ -1729,7 +1729,7 @@ async function handleOneBotAction(packet) {
   }
 }
 
-async function runActiveSessionSelfCheck() {
+async function runActiveSessionSelfCheck({ autoHeal = true } = {}) {
   lastSelfCheckAtMs = Date.now();
   if (shuttingDown || !sessionActivated || kickedOffline) {
     lastSelfCheckOk = Boolean(sessionActivated && msfOnline && !kickedOffline);
@@ -1744,22 +1744,29 @@ async function runActiveSessionSelfCheck() {
   }
 
   try {
-    if (msgSvc && typeof msgSvc.startMsgSync === 'function') {
+    if (autoHeal && msgSvc && typeof msgSvc.startMsgSync === 'function') {
       try { msgSvc.startMsgSync(); } catch {}
     }
-    if (profileSvc && typeof profileSvc.getUserSimpleInfo === 'function' && selfUid) {
+    if (autoHeal && profileSvc && typeof profileSvc.getUserSimpleInfo === 'function' && selfUid) {
       try { profileSvc.getUserSimpleInfo(true, [selfUid]); } catch {}
     }
     if (loginSvc && typeof loginSvc.getLoginList === 'function') {
-      await Promise.race([
-        loginSvc.getLoginList().catch(() => null),
-        new Promise((r) => setTimeout(r, 3000)),
-      ]);
+      let timeout;
+      try {
+        await Promise.race([
+          loginSvc.getLoginList(),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Login service probe timed out')), 3000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
     }
-    if (!wsConnected) {
+    if (autoHeal && !wsConnected) {
       connectReverseWs();
     }
-    if (!msfOnline && !msfRecoveryTimer) {
+    if (autoHeal && !msfOnline && !msfRecoveryTimer) {
       msfRecoveryTimer = setTimeout(() => {
         msfRecoveryTimer = null;
         if (!msfOnline && sessionActivated && !kickedOffline && !shuttingDown) {
@@ -1786,14 +1793,7 @@ async function runActiveSessionSelfCheck() {
 
 function connectReverseWs() {
   if (shuttingDown || !sessionActivated || kickedOffline) return;
-  if (wsReconnectTimer) {
-    clearTimeout(wsReconnectTimer);
-    wsReconnectTimer = null;
-  }
-  if (ws) {
-    try { ws.close(); } catch {}
-    ws = null;
-  }
+  disconnectReverseWs();
 
   const u = new URL(reverseWsUrl);
   if (reverseWsToken) {
@@ -1816,8 +1816,16 @@ function connectReverseWs() {
     sock = new WebSocket(targetUrl);
   }
   ws = sock;
+  const connectTimeout = setTimeout(() => {
+    if (ws === sock && !wsConnected) {
+      emitLog('warn', 'Reverse WS handshake timed out, retrying.');
+      connectReverseWs();
+    }
+  }, 10_000);
+  connectTimeout.unref?.();
 
   sock.addEventListener('open', () => {
+    clearTimeout(connectTimeout);
     if (ws !== sock) return;
     wsConnected = true;
     emitLog('info', `OneBot Reverse WS connected as QQ ${selfUin}`);
@@ -1845,6 +1853,7 @@ function connectReverseWs() {
   });
 
   sock.addEventListener('message', (evt) => {
+    if (ws !== sock) return;
     try {
       const packet = JSON.parse(String(evt.data));
       if (packet && typeof packet.action === 'string') {
@@ -1854,7 +1863,9 @@ function connectReverseWs() {
   });
 
   const onClose = () => {
+    clearTimeout(connectTimeout);
     if (ws !== sock) return;
+    ws = null;
     wsConnected = false;
     if (wsHeartbeatTimer) {
       clearInterval(wsHeartbeatTimer);
@@ -2110,7 +2121,7 @@ async function activateSession(loginInfo = {}) {
                     ? args[1]
                     : safeStr(first?.errMsg || first?.errStr || `onSendMsgError(${errCode})`);
                   const rec = (typeof first === 'object' && first) ? first : (typeof args[2] === 'object' ? args[2] : {});
-                  emitLog('warn', `onSendMsgError: code=${errCode} msg=${errMsg} raw=${JSON.stringify(args).slice(0, 320)}`);
+                  emitLog('warn', `onSendMsgError: code=${errCode} msg=${errMsg}`);
                   const pending = findMatchingPendingSend(rec, { allowPeerFallback: true });
                   if (pending) {
                     settlePendingSend(pending, { result: errCode || -1, errMsg });
@@ -2119,7 +2130,7 @@ async function activateSession(loginInfo = {}) {
               }
               if (prop === 'onRichMediaUploadComplete') {
                 return (info) => {
-                  emitLog('info', `onRichMediaUploadComplete: ${JSON.stringify(info || {}).slice(0, 320)}`);
+                  emitLog('info', `onRichMediaUploadComplete`);
                   const pending = findMatchingPendingSend(info, { allowPeerFallback: true });
                   if (pending) {
                     const code = Number(info?.result ?? info?.errCode ?? 0);
@@ -2434,7 +2445,7 @@ process.on('message', (msg) => {
     }
   } else if (msg.cmd === 'probe_session') {
     const reqId = safeStr(msg.reqId);
-    void runActiveSessionSelfCheck().then((res) => {
+    void runActiveSessionSelfCheck({ autoHeal: msg.autoHeal !== false }).then((res) => {
       ipcSend({ type: 'probe_result', reqId, ...res });
     });
   }
@@ -2496,6 +2507,7 @@ async function bootstrap() {
           }
         } else if (prop === 'onLoginConnected') {
           loginConnected = true;
+          ipcSend({ type: 'login_progress' });
           emitLog('info', 'MSF login server connected.');
           void (async () => {
             await refreshLoginList();
@@ -2517,7 +2529,8 @@ async function bootstrap() {
           })();
         } else if (prop === 'onLoginDisConnected') {
           loginConnected = false;
-          emitLog('warn', `MSF login server disconnected: ${JSON.stringify(args)}`);
+          ipcSend({ type: 'login_progress' });
+          emitLog('warn', 'MSF login server disconnected.');
         } else if (prop === 'onQRCodeGetPicture') {
           const data = args[0] || {};
           const rawB64 = safeStr(data.pngBase64QrcodeData);
@@ -2546,7 +2559,7 @@ async function bootstrap() {
           void activateSession(info);
         } else if (prop === 'onUserLoggedIn') {
           const info = args[0] || {};
-          emitLog('info', `onUserLoggedIn: ${JSON.stringify(info).slice(0, 160)}`);
+          emitLog('info', 'onUserLoggedIn');
           void activateSession(info);
         } else if (prop === 'onQRCodeSessionFailed') {
           const errMsg = safeStr(args[1] || args[0] || '二维码已过期，请刷新');

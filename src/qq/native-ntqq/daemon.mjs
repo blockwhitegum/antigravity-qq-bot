@@ -82,6 +82,11 @@ export class NativeNtqqDaemon {
     this.lastPongAtMs = 0;
     this.lastWatchdogAtMs = 0;
     this.wsDisconnectedSinceMs = 0;
+    this.workerWsToken = null;
+    this.workerStartedMs = 0;
+    this.workerDisconnectedMs = 0;
+    this.lastLoginProgressMs = 0;
+    this.stopping = null;
 
     this.snapshot = {
       engine: 'mac-ntqq',
@@ -163,17 +168,23 @@ export class NativeNtqqDaemon {
       if (cfgPath && fs.existsSync(cfgPath)) {
         this.config = loadConfig(cfgPath);
       }
-      this.snapshot.reverseWsUrl = this._buildReverseWsUrl();
+      // A status read must not overwrite the endpoint the worker actually
+      // reported. The watchdog compares that value against disk configuration.
+      if (!this.worker) this.snapshot.reverseWsUrl = this._buildReverseWsUrl();
     } catch {}
     return {
       ok: true,
       ...this.snapshot,
+      manualStop: this.manualStop,
+      workerStartedMs: this.workerStartedMs,
+      lastLoginProgressMs: this.lastLoginProgressMs,
       running: Boolean(this.worker && this.worker.exitCode === null),
       pid: this.worker?.pid ?? null,
     };
   }
 
   ensureWorkerStarted({ autoRequestQr = false } = {}) {
+    if (this.stopping) return { ok: false, error: 'Worker is stopping' };
     this.qqInfo = detectInstalledMacQQ();
     this.snapshot.available = this.qqInfo.available;
     this.snapshot.qqVersion = this.qqInfo.version || '';
@@ -230,6 +241,18 @@ export class NativeNtqqDaemon {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     this.worker = child;
+    this.workerStartedMs = Date.now();
+    this.workerDisconnectedMs = 0;
+    this.lastLoginProgressMs = this.workerStartedMs;
+    this.workerWsToken = workerCfg.reverseWsToken;
+    this.snapshot.reverseWsUrl = workerCfg.reverseWsUrl;
+    this.snapshot.lastSelfCheckAtMs = 0;
+    this.snapshot.lastPongAtMs = 0;
+    this.snapshot.kickedOffline = false;
+    this.snapshot.lastSelfCheckOk = true;
+    this.snapshot.reverseWsConnected = false;
+    this.snapshot.msfOnline = false;
+    this.wsDisconnectedSinceMs = 0;
     this.manualStop = false;
     this.pendingPingSentAtMs = 0;
     this.lastPongAtMs = Date.now();
@@ -246,15 +269,29 @@ export class NativeNtqqDaemon {
       if (text) this._pushLog('warn', text.slice(0, 400));
     });
 
+    child.on('error', (err) => {
+      if (this.worker !== child) return;
+      this._pushLog('warn', 'NTQQ worker IPC error (' + (err.code || 'unknown') + ')');
+      if (!child.pid) {
+        this._releaseWorker();
+        this.snapshot.state = 'stopped';
+        this.snapshot.stateText = '内核启动失败';
+      }
+    });
     child.on('message', (msg) => {
+      if (this.worker !== child) return;
       if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'login_progress') {
+        this.lastLoginProgressMs = Date.now();
+        return;
+      }
       if (msg.type === 'log') {
         this._pushLog(msg.level || 'info', msg.message, msg.tsMs);
         return;
       }
       if (msg.type === 'msf_reconnect_needed') {
         const now = Date.now();
-        if (this.recoveringMsf || now - this.lastAutoRecoverAtMs < 30_000) {
+        if (this.manualStop || this.recoveringMsf || now - this.lastAutoRecoverAtMs < 30_000) {
           return;
         }
         this.recoveringMsf = true;
@@ -263,6 +300,7 @@ export class NativeNtqqDaemon {
         void (async () => {
           try {
             await this.stopWorker();
+            if (this.manualStop) return;
             if (this._hasSavedAccount()) {
               this.ensureWorkerStarted({ autoRequestQr: false });
             } else {
@@ -309,6 +347,7 @@ export class NativeNtqqDaemon {
       }
       if (msg.type === 'status') {
         const hadQr = Boolean(this.snapshot.qr?.pngDataUrl);
+        if (msg.state && msg.state !== this.snapshot.state) this.lastLoginProgressMs = Date.now();
         this.snapshot.state = msg.state || this.snapshot.state;
         this.snapshot.stateText = msg.stateText || this.snapshot.stateText;
         this.snapshot.selfUin = msg.selfUin ?? this.snapshot.selfUin;
@@ -347,10 +386,7 @@ export class NativeNtqqDaemon {
 
     child.on('exit', (code, signal) => {
       if (this.worker === child) {
-        this.worker = null;
-        this.snapshot.running = false;
-        this.snapshot.pid = null;
-        this.snapshot.reverseWsConnected = false;
+        this._releaseWorker();
         if (this.snapshot.state !== 'logged_out') {
           this.snapshot.state = 'stopped';
           this.snapshot.stateText = code === 0 ? '内核已停止' : `内核已退出 (code=${code ?? 'null'} signal=${signal ?? 'none'})`;
@@ -365,10 +401,38 @@ export class NativeNtqqDaemon {
   }
 
   async stopWorker() {
+    if (this.stopping) return this.stopping;
     if (!this.worker) return { ok: true, stopped: true };
-    const child = this.worker;
+    this.stopping = this._stopCurrentWorker().finally(() => { this.stopping = null; });
+    return this.stopping;
+  }
+
+  _releaseWorker() {
     this.worker = null;
-    try { child.send({ cmd: 'logout' }); } catch {}
+    this.snapshot.running = false;
+    this.snapshot.pid = null;
+    this.snapshot.reverseWsConnected = false;
+    this.snapshot.qr = null;
+    this.lastLoginProgressMs = 0;
+    this.wsDisconnectedSinceMs = 0;
+    this.pendingPingSentAtMs = 0;
+    this.workerStartedMs = 0;
+    this.workerDisconnectedMs = 0;
+    this.workerWsToken = null;
+    this.snapshot.msfOnline = false;
+    for (const waiter of this.ipcWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+    this.ipcWaiters.clear();
+  }
+
+  async _stopCurrentWorker() {
+    const child = this.worker;
+    this._releaseWorker();
+    if (child.connected) {
+      try { child.send({ cmd: 'logout' }, () => {}); } catch {}
+    }
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch {}
@@ -380,19 +444,16 @@ export class NativeNtqqDaemon {
       });
       try { child.kill('SIGTERM'); } catch {}
     });
-    this.snapshot.running = false;
-    this.snapshot.pid = null;
-    this.snapshot.reverseWsConnected = false;
-    this.snapshot.qr = null;
     this.snapshot.state = 'stopped';
     this.snapshot.stateText = '内核已停止';
     this._broadcast('status', this.getStatus());
+    this._resolveQrWaiters(this.getStatus());
     return { ok: true, stopped: true };
   }
 
   async requestQrCode({ waitMs = 6000 } = {}) {
     const startRes = this.ensureWorkerStarted({ autoRequestQr: true });
-    if (!startRes.ok) return { ok: false, error: startRes.error, ...this.getStatus() };
+    if (!startRes.ok) return { ...this.getStatus(), ok: false, error: startRes.error };
 
     if (this.worker && this.worker.connected) {
       this.snapshot.qr = null;
@@ -412,7 +473,7 @@ export class NativeNtqqDaemon {
     return this.getStatus();
   }
 
-  async runWatchdogTick({ manual = false } = {}) {
+  async runWatchdogTick({ manual = false, autoHeal = true, reconnectWs = false } = {}) {
     const now = Date.now();
     this.lastWatchdogAtMs = now;
     this.snapshot.lastWatchdogAtMs = now;
@@ -429,34 +490,47 @@ export class NativeNtqqDaemon {
     const expectedWsToken = String(this.config.onebot?.reverseWs?.accessToken || '');
     const workerRunning = Boolean(this.worker && this.worker.exitCode === null);
 
-    if (!workerRunning && !this.manualStop && this.qqInfo?.available && this._hasSavedAccount() && this.snapshot.state === 'stopped') {
+    if (this.stopping || this.recoveringMsf || this.manualStop) return { ok: true, actions, status: this.getStatus() };
+    if (autoHeal && !workerRunning && this.qqInfo?.available && this._hasSavedAccount() && this.snapshot.state === 'stopped') {
       actions.push('auto_started_stopped_worker');
       this._pushLog('info', '[SelfCheck] Detected stopped worker with saved login; auto-starting NTQQ worker.');
       this.ensureWorkerStarted({ autoRequestQr: false });
       return { ok: true, actions, status: this.getStatus() };
     }
 
-    if (workerRunning && this.worker.connected) {
-      if (!manual && this.pendingPingSentAtMs > 0 && now - this.pendingPingSentAtMs > 25_000 && !this.recoveringMsf) {
-        actions.push('restarted_hung_worker_ipc');
-        this._pushLog('warn', '[SelfCheck] NTQQ worker IPC unresponsive for >25s; restarting worker...');
-        this.pendingPingSentAtMs = 0;
+    if (workerRunning) {
+      if (this.worker.connected) this.workerDisconnectedMs = 0;
+      else this.workerDisconnectedMs ||= now;
+      const ipcSince = this.pendingPingSentAtMs || this.workerDisconnectedMs;
+      const hungIpc = ipcSince > 0 && now - ipcSince > 25_000;
+      // A network outage can cause minutes of regular login retry callbacks.
+      // Restart only a *silent* startup, never an active login or QR wait.
+      const stalledLogin = ['starting', 'connecting', 'logging_in'].includes(this.snapshot.state)
+        && this.lastLoginProgressMs > 0 && now - this.lastLoginProgressMs >= 180_000
+        && !this.snapshot.qr && !this.snapshot.kickedOffline;
+      if (autoHeal && !manual && (hungIpc || stalledLogin)) {
+        actions.push(hungIpc ? 'restarted_hung_worker_ipc' : 'restarted_stalled_login');
+        this._pushLog('warn', '[SelfCheck] ' + actions[0]);
         await this.stopWorker();
-        this.ensureWorkerStarted({ autoRequestQr: !this._hasSavedAccount() });
+        if (!this.manualStop) this.ensureWorkerStarted({ autoRequestQr: !this._hasSavedAccount() });
         return { ok: true, actions, status: this.getStatus() };
       }
+      if (!this.worker.connected) return { ok: false, actions: ['worker_ipc_disconnected'], status: this.getStatus() };
 
-      const wsUrlChanged = Boolean(this.snapshot.reverseWsUrl && this.snapshot.reverseWsUrl !== expectedWsUrl);
+      const worker = this.worker;
+      const wsUrlChanged = this.snapshot.reverseWsUrl !== expectedWsUrl || this.workerWsToken !== expectedWsToken;
       const wsStuckOffline = this.snapshot.state === 'online'
         && !this.snapshot.reverseWsConnected
         && (manual || (this.wsDisconnectedSinceMs > 0 && now - this.wsDisconnectedSinceMs >= 12_000));
-      if (wsUrlChanged || wsStuckOffline) {
+      if (autoHeal && (wsUrlChanged || wsStuckOffline || reconnectWs)) {
         actions.push(wsUrlChanged ? 'synced_reverse_ws_endpoint' : 'triggered_reverse_ws_reconnect');
         try {
           this.worker.send({
-            cmd: 'update_ws',
+            cmd: reconnectWs && !wsUrlChanged ? 'reconnect_ws' : 'update_ws',
             reverseWsUrl: expectedWsUrl,
             reverseWsToken: expectedWsToken,
+          }, (err) => {
+            if (!err && this.worker === worker) this.workerWsToken = expectedWsToken;
           });
         } catch {}
       }
@@ -477,10 +551,11 @@ export class NativeNtqqDaemon {
       if (pingWaiter) {
         const pong = await pingWaiter;
         if (!pong) {
-          actions.push('worker_ipc_ping_timeout');
+          return { ok: false, actions: [...actions, 'worker_ipc_ping_timeout'], status: this.getStatus() };
         }
       }
 
+      if (worker !== this.worker) return { ok: false, actions: [...actions, 'worker_changed'], status: this.getStatus() };
       if (manual && this.snapshot.state === 'online') {
         const probeId = `probe_${crypto.randomBytes(4).toString('hex')}`;
         const probeWaiter = new Promise((resolve) => {
@@ -491,8 +566,11 @@ export class NativeNtqqDaemon {
           timer.unref?.();
           this.ipcWaiters.set(probeId, { resolve, timer });
         });
-        try { this.worker.send({ cmd: 'probe_session', reqId: probeId }); } catch {}
-        await probeWaiter;
+        try { this.worker.send({ cmd: 'probe_session', reqId: probeId, autoHeal }); } catch {}
+        const probe = await probeWaiter;
+        if (!probe?.ok) {
+          return { ok: false, actions: [...actions, probe ? 'worker_session_unhealthy' : 'worker_probe_timeout'], status: this.getStatus() };
+        }
       }
     }
 
@@ -593,6 +671,7 @@ export class NativeNtqqDaemon {
               maxPages: Number(body.maxPages) || 20,
             });
           });
+          if (!result) return sendJson(req, res, 503, { ok: false, error: 'NTQQ worker stopped', messages: [] });
           return sendJson(req, res, result.ok ? 200 : 500, result);
         }
 
@@ -616,7 +695,8 @@ export class NativeNtqqDaemon {
         }
 
         if (req.method === 'POST' && url.pathname === '/api/ntqq/selfcheck') {
-          const report = await this.runWatchdogTick({ manual: true });
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const report = await this.runWatchdogTick({ manual: true, autoHeal: body.autoHeal !== false, reconnectWs: body.reconnectWs === true });
           return sendJson(req, res, 200, report);
         }
 
@@ -673,6 +753,7 @@ export class NativeNtqqDaemon {
   }
 
   async stop() {
+    this.manualStop = true;
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;

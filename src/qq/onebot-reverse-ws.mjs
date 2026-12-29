@@ -119,14 +119,25 @@ export class OneBotReverseWsServer extends EventEmitter {
     return { host: this.host, port: this.boundPort, path: this.wsPath };
   }
 
+  _rejectPendingRpc() {
+    for (const entry of this.pendingRpc.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('OneBot Reverse WS disconnected before action completed'));
+    }
+    this.pendingRpc.clear();
+  }
+
   _attachClient(socket, req, head) {
     // Replace any stale socket
     if (this.activeSocket && this.activeSocket !== socket) {
+      this._rejectPendingRpc();
       try { this.activeSocket.destroy(); } catch {}
     }
 
     this.activeSocket = socket;
     this.connected = true;
+    this.lastHeartbeatMs = 0;
+    this.lastEventMs = Date.now();
     this.selfId = String(req.headers['x-self-id'] ?? this.selfId ?? '');
     this.clientRole = String(req.headers['x-client-role'] ?? 'Universal');
     this.emit('connected', {
@@ -219,7 +230,8 @@ export class OneBotReverseWsServer extends EventEmitter {
     };
 
     socket.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      if (this.activeSocket !== socket) return;
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
       processFrames();
     });
 
@@ -227,12 +239,7 @@ export class OneBotReverseWsServer extends EventEmitter {
       if (this.activeSocket === socket) {
         this.activeSocket = null;
         this.connected = false;
-        // Reject pending RPCs cleanly
-        for (const [echo, entry] of this.pendingRpc) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error('OneBot Reverse WS disconnected before action completed'));
-          this.pendingRpc.delete(echo);
-        }
+        this._rejectPendingRpc();
         this.emit('disconnected', { code: 1006, reason: 'client_closed' });
       }
     };
@@ -352,6 +359,7 @@ export class OneBotReverseWsServer extends EventEmitter {
   }
 
   async stop() {
+    this._rejectPendingRpc();
     if (this.activeSocket) {
       try { this.activeSocket.destroy(); } catch {}
       this.activeSocket = null;

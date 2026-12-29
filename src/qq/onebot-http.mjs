@@ -1,4 +1,5 @@
 import { auditOutboundText, mdToPlain, splitForQQ } from './text-utils.mjs';
+import { rateWindow } from './rate-window.mjs';
 
 export function parseChatKey(chatKey) {
   const m = /^(group|private):(\d+)$/.exec(String(chatKey ?? '').trim());
@@ -64,6 +65,14 @@ export class SafeOneBotHttpClient {
 
   addSecret(secret) {
     if (secret && String(secret).length >= 8) this.knownSecrets.add(String(secret));
+  }
+
+  sendBudget(nowMs = Date.now()) {
+    const limits = this.config.social?.rateLimit ?? {};
+    return {
+      minute: rateWindow(this.sendTimestamps, nowMs, 60_000, Number(limits.maxSendsPerMinute) || 32),
+      hour: rateWindow(this.sendTimestamps, nowMs, 3_600_000, Number(limits.maxSendsPerHour) || 480),
+    };
   }
 
   _checkSendRateLimit(nowMs = Date.now()) {
