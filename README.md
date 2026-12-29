@@ -1,30 +1,37 @@
-# Antigravity QQ-Agent (Memory-First · Gemini Helium · Native macOS & Windows)
+# Antigravity QQ Agent
 
-原生运行在 **Google Antigravity App** 中的跨平台 QQ 群机器人系统：
-- **零 Docker 原生 macOS 支持**：内置零依赖 RFC 6455 **OneBot v11 反向 WebSocket 服务端**（支持双向 Action RPC），原生对接 Apple Silicon / Intel 的 **Lagrange.OneBot**（无需 Docker Desktop，无需桌面 QQ.app，内存 < 100 MB）；同时完全兼容 Windows **SnowLuma** 正向 WS+HTTP。
-- **4 层 SQLite 认知记忆引擎**：融合 **Hermes Agent**（硬上限核心记忆 + 冻结前缀缓存 + SQLite FTS5）、**Letta**（异步睡眠时间整理）、**Mem0**（原地冲突合并）与 **Zep/Graphiti**（双时态事实替代链），彻底告别把记忆堆在聊天记录里的低效模式。
-- **Gemini Helium 低幻觉配置**：默认聊天模型 **`gemini-helium-high`**（高思考低幻觉与回复速度的最佳平衡），后台记忆整理 **`gemini-helium-medium`**，配合严格的抗幻觉事实锚定规则。
-- **6 标签页全功能管理 WebUI (`http://127.0.0.1:3190/?token=...`)**：实时事件流、**每轮真实思考过程 (CoT) + 发送上下文分段透视**、四层记忆增删改查与混合召回测试、人格工作室（热生效 + 历史版本一键回滚）、可视化模型/白名单/限流配置中心、以及 0-Token 上下文沙盒调试器。
-- **零外部 npm 依赖**：直接基于 Node.js 22.5+/26 内置 `node:sqlite` (FTS5)、原生 `WebSocket` 与 `node:http`。
+QQ 群聊和私聊机器人，使用 Google Antigravity 托管 Gateway 和 5 个常驻 MCP 工具。记忆引擎基于 SQLite 和 FTS5，支持分会话召回、成员卡、事实修订和空闲整理。Node.js 层无第三方 npm 依赖。
 
-## 快速开始
+## 原生 macOS
 
-### MacBook 原生部署（零 Docker）
-详见完整指南：[MACBOOK_DEPLOY.md](MACBOOK_DEPLOY.md)，或一键执行：
-```bash
-bash scripts/setup-macos.sh
-```
+1. 准备 Antigravity、官方 QQ.app、Xcode Command Line Tools 和支持 `node:sqlite` 的 Node.js。项目要求 Node.js 22.5+，原生 NTQQ 路径已在 Apple Silicon 和 Homebrew Node 25 验证。使用独立的机器人数据目录。
+2. 首次部署复制 `config.example.json` 为 `config.json`，填写 `ownerQQ`、`allow.groups` 和 `allow.private`，已有配置请保留。默认拒绝不在名单中的会话，显式拒绝优先。确认反向 WS 的主机、端口和路径与接入端一致。
+3. 在仓库根目录运行 `npm test` 和 `npm run install-plugin`，然后在 Antigravity 的已安装插件中启用 **QQ Agent (Memory-First)**。Gateway 通过本机的 OneBot v11 反向 WebSocket 与 NTQQ 通信。在管理面板完成首次登录。仅独立运行守护进程时才需要 `npm run ntqq`，请避免重复启动。
+4. 如需桌面操作，再启用 **computer-use** 并检查 macOS 辅助功能和录屏权限。`npm run build:app` 用于构建和安装可选的 SwiftUI 控制面板。
 
-### Windows（衔接已有 SnowLuma）
-```powershell
-node scripts/install-plugin.mjs
-npm test
-```
-然后在 Antigravity App 左侧 **Plugins → Installed** 启用 **QQ Agent (Memory-First)**，手动启动 `SnowLuma/launcher.bat` 即可。
+插件安装器将启动脚本指向当前仓库。移动仓库后需要重新安装。同步只替换有变化的文件，保留现有截图和源码未变的 MacCuaHelper。修改常驻代码后，请在空闲时刷新对应插件或重启相应守护进程。只重载 Gateway 无法刷新已运行的 MCP 或 NTQQ worker。
 
-## 常用命令
-- 运行全部自动化测试：`npm test`
-- 运行 Token 效率基准对比：`npm run benchmark`
-- 打包洁净便携部署包（`.zip` + `.tar.gz`）：`node scripts/build-bundle.mjs`
-- 查看运行与记忆状态：`node src/gateway/cli.mjs status`
-- 命令行测试混合记忆召回：`node src/gateway/cli.mjs recall group:<群号> "关键词"`
+[旧版部署指南](MACBOOK_DEPLOY.md) 和 `scripts/setup-macos.sh` 使用 Lagrange.OneBot。原生 NTQQ 无需 Docker 或 Lagrange。Windows 可继续使用 SnowLuma 的正向 WS 和 HTTP，配置后在 Antigravity 中启用 QQ Agent 并启动 SnowLuma。
+
+## 记忆范围
+
+群聊使用本群记忆。私聊优先使用本人的私聊资料，允许读取有权访问的共同白名单群背景，来源会标明。普通好友的私聊相互隔离。`runtime.ownerReadOtherDms` 默认为 `true`，允许主人在自己的私聊中只读查询其他明确列入白名单的私聊。改成 `false` 可关闭这一例外。跨会话发送权限与读取权限分别检查。
+
+回复和后台整理的默认模型分别为 `gemini-helium-low`、`gemini-helium-medium`。短会话复用期间只补充新消息和变化的记忆，权限变化会使当前上下文失效。
+
+## 运行检查
+
+在项目根目录使用下列命令。诊断仅连接本机，输出聚合状态，不输出原始事件、消息、账号或令牌。
+
+| 命令 | 用途 |
+| --- | --- |
+| `npm run diagnose` | 读取当前队列、额度、近期事件类型、上次五层检查、NTQQ 和桌面权限状态 |
+| `npm run diagnose -- --probe` | 先保留心跳快照，再执行 `POST /api/selfcheck`，指定 `autoHeal: false`。不发 QQ 消息 |
+| `node scripts/repair-memory.mjs` | 只读核对旧版个人事实的工具回执、原始消息与当前归属，只输出数量 |
+| `npm test` | 运行自动化测试 |
+| `npm run benchmark` | 运行合成提示词估算，不代表实际模型计费 |
+| `npm run bundle` | 创建便携部署包 |
+
+`diagnose` 返回非零退出码时，先看 `errors`、`checkAgeSec` 和 `checks`。快照超过 150 秒或缺失可用 `--probe` 复查。`quota` 对应 `/api/status` 的 `router.wakeBudget` 和 `router.sendBudget`，其中 `retryAfterMs` 为正表示仍需等待。普通触发和直接点名共用计数，后者有更高的上限。`queue` 显示最长回合和最久排队时间。桌面权限单列，文字聊天可独立运行。
+
+仅在核准候选数量和范围后，才使用 `node scripts/repair-memory.mjs --apply`。脚本要求 Node 支持 SQLite 在线备份，先在数据库旁的 `before-repair-*` 私有目录生成并验证快照，再以事务校准仍然匹配的事实。请保管好备份，不要用旧库覆盖后续聊天。配置、数据、备份和本地运行日志均须留在本机。
