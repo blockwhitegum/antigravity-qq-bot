@@ -90,6 +90,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     activeWindowMs: 300_000,
     activeReplyProbability: 0.85,
     ambientReplyProbability: 0.38,
+    chatterCooldownMs: 45_000,
     proactiveEnabled: true,
     proactiveIdleMinutes: 45,
     proactiveCooldownMinutes: 90,

@@ -66,8 +66,8 @@ export class SocialRouter {
     return {
       botNames: mergedNames,
       activeWindowMs: p.activeWindowMs,
-      activeReplyProbability: p.activeReplyProbability,
-      ambientReplyProbability: p.ambientReplyProbability,
+      activeReplyProbability: !p.hasExplicitOverride && social.activeReplyProbability === 0 ? 0 : p.activeReplyProbability,
+      ambientReplyProbability: !p.hasExplicitOverride && social.ambientReplyProbability === 0 ? 0 : p.ambientReplyProbability,
       questionTrigger: p.hasExplicitOverride ? p.questionTrigger : (triggers.question === true || p.questionTrigger),
       chatterBoostThreshold: p.chatterBoostThreshold,
       proactiveIdleMinutes: p.proactiveIdleMinutes,
@@ -85,6 +85,7 @@ export class SocialRouter {
         lastBotReplyMs: 0,
         lastWakeMs: 0,
         lastPeerMsgMs: 0,
+        lastChimeInMs: 0,
         consecutivePeerMsgs: 0,
         lastProactiveMs: 0,
         proactiveDayKey: '',
@@ -226,6 +227,18 @@ export class SocialRouter {
       return { shouldWake: true, reason: 'direct_question', priority: 4 };
     }
 
+    // Only unsolicited group interjections share this soft budget. Never
+    // delay a DM, a direct question or a reply to the ongoing conversation.
+    const { normal } = this._wakeLimits();
+    if (eff.ambientReplyProbability > 0 && normal >= 8 &&
+        this.wakeTimestamps.filter((at) => nowMs - at < 3_600_000).length >= Math.floor(normal * 0.75)) {
+      return { shouldWake: false, reason: 'ambient_budget_reserved', priority: 0 };
+    }
+    const cooldown = Number(this.config.social?.chatterCooldownMs ?? 45_000);
+    if (st.lastChimeInMs && nowMs - st.lastChimeInMs < cooldown) {
+      return { shouldWake: false, reason: 'chatter_cooldown', priority: 0 };
+    }
+
     // Lively peer chatter boost (when others chat back-and-forth without including the bot)
     const chatterRecent = st.lastPeerMsgMs > 0 && nowMs - st.lastPeerMsgMs <= 180_000;
     if (eff.ambientReplyProbability > 0 && chatterRecent && st.consecutivePeerMsgs >= eff.chatterBoostThreshold) {
@@ -280,6 +293,7 @@ export class SocialRouter {
     const st = this._getState(evt.chatKey);
     const nowMs = this.now();
     if (!evt.isSelf && isChatAllowed(this.config, evt.chatKey)) {
+      if (nowMs - st.lastPeerMsgMs > 180_000) st.consecutivePeerMsgs = 0;
       st.consecutivePeerMsgs += 1;
       st.lastPeerMsgMs = nowMs;
       st.awaitingProactiveReply = false;
@@ -414,6 +428,10 @@ export class SocialRouter {
     const batch = st.pendingBuffer.splice(0, st.pendingBuffer.length);
     st.pendingReasons.clear();
     st.firstPendingMs = 0;
+    if (reasons.length && reasons.every((r) => r === 'ambient' || r === 'peer_chatter_chimein')) {
+      st.lastChimeInMs = nowMs;
+      st.consecutivePeerMsgs = 0;
+    }
     st.lastWakeMs = nowMs;
     this.wakeTimestamps.push(nowMs);
     this.inFlightChats.add(chatKey);

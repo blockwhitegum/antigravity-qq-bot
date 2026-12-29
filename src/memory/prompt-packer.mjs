@@ -96,7 +96,8 @@ function formatCard(card) {
 
 function formatSlang(s, chatKey) {
   const source = s.chat_key && s.chat_key !== chatKey ? '[' + s.chat_key + '] ' : '';
-  return '- ' + source + s.term + ': ' + s.meaning;
+  const hint = truncateLine(String(s.usage_hint || '').replace(/\s+/g, ' ').trim(), 60);
+  return '- ' + source + s.term + ': ' + s.meaning + (hint ? '（接法 ' + hint + '）' : '');
 }
 
 function sharedContext(sharedGroupCores, sharedGroupFiles, nowMs) {

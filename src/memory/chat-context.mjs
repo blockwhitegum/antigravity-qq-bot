@@ -84,8 +84,8 @@ export function packChatTurn(memory, config, frame, {
   const speakerCards = currentCards.filter((c) => changed('card:' + c.userId, [c.source, c.displayName, c.cardText]));
   const affinities = memory.getAffinitiesForUsers(speakerIds, { chatKey })
     .filter((a) => changed('affinity:' + a.userId, [a.displayName, a.score, a.mood, a.relationLabel]));
-  const slangMatches = memory.matchSlangInText([chatKey, ...sharedGroups], messages.map((m) => m.content).join(' '), 4)
-    .filter((s) => changed('slang:' + s.term, [s.chat_key, s.meaning]));
+  const slangMatches = memory.matchSlangInText([chatKey, ...sharedGroups], messages.filter((m) => !m.isSelf).map((m) => m.content).join(' '), 4)
+    .filter((s) => changed('slang:' + s.term, [s.chat_key, s.meaning, s.usage_hint]));
   const recalledIds = [...seen.keys()].filter((key) => key.startsWith('fact:')).map((key) => key.slice(5));
   const invalidated = memory.invalidatedFacts(recalledIds, [chatKey, ...sharedGroups]);
   for (const id of invalidated) seen.delete('fact:' + id);

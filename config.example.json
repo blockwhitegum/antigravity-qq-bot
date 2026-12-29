@@ -61,6 +61,7 @@
     "activeWindowMs": 90000,
     "activeReplyProbability": 0.35,
     "ambientReplyProbability": 0.0,
+    "chatterCooldownMs": 45000,
     "proactiveEnabled": false,
     "triggers": {
       "atMention": true,

@@ -96,6 +96,27 @@ function placeholders(values) {
   return values.map(() => '?').join(', ');
 }
 
+// Only explicit alternatives are aliases. Splitting on everyday Chinese
+// conjunctions would turn unrelated words into triggers.
+function slangMatch(term, text) {
+  const key = term.normalize('NFKC').toLowerCase().trim();
+  const candidates = new Set([key]);
+  for (const part of key.split(/[/|、,()]+/)) {
+    const alias = part.trim();
+    if (alias.length < 2) continue;
+    candidates.add(alias);
+    const chain = /^(\d{2,})\s*(?:接|->|→)\s*(\d{2,})$/.exec(alias);
+    if (chain) candidates.add(chain[1]).add(chain[2]);
+  }
+  for (const value of candidates) {
+    if (!value || !text.includes(value)) continue;
+    if (!/^[a-z0-9_]+$/.test(value)) return value;
+    // Do not trigger numeric or Latin memes inside a longer ID or word.
+    if (new RegExp('(?:^|[^a-z0-9_])' + value + '(?![a-z0-9_])').test(text)) return value;
+  }
+  return '';
+}
+
 // High n-gram similarity alone cannot tell "喜欢" and "不喜欢" apart,
 // or distinguish a changed date, quantity or time from a paraphrase.
 function factQualifiers(content) {
@@ -1371,18 +1392,17 @@ export class CognitiveMemoryEngine {
     const rows = this.db
       .prepare(`SELECT chat_key, term, meaning, usage_hint FROM slang WHERE chat_key IN (${placeholders}) ORDER BY chat_key = ? DESC, confidence DESC LIMIT 80`)
       .all(...keys, keys[0]);
-    const lower = String(text ?? '').toLowerCase();
+    const lower = String(text ?? '').normalize('NFKC').toLowerCase();
+    if (!lower.trim()) return [];
     const out = [];
     const seen = new Set();
     for (const r of rows) {
       const term = String(r.term || '');
-      const key = term.toLowerCase();
+      const key = slangMatch(term, lower);
       if (!key || seen.has(key)) continue;
-      if (lower.includes(key)) {
-        seen.add(key);
-        out.push(r);
-        if (out.length >= limit) break;
-      }
+      seen.add(key);
+      out.push(r);
+      if (out.length >= limit) break;
     }
     return out;
   }
