@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadOrCreateControlToken } from '../config.mjs';
-import { CognitiveMemoryEngine } from '../memory/engine.mjs';
+import { canonicalEntityId, CognitiveMemoryEngine } from '../memory/engine.mjs';
+import { sharedGroupsForChat as resolveSharedGroups } from '../memory/chat-context.mjs';
 import { formatCompactMessageLine } from '../memory/prompt-packer.mjs';
 import { estimateTokens } from '../memory/tokenizer.mjs';
 import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
@@ -82,11 +83,7 @@ export function createQqHubMcpServer({
   }
 
   function sharedGroupsForChat(chatKey) {
-    const cfg = getCfg();
-    const ck = String(chatKey ?? '').trim();
-    if (!ck.startsWith('private:') || typeof memory.resolveSharedGroupsForUser !== 'function') return [];
-    const uid = ck.slice('private:'.length);
-    return memory.resolveSharedGroupsForUser(uid, cfg.allow?.groups || [], { ownerQQ: cfg.ownerQQ });
+    return resolveSharedGroups(memory, getCfg(), chatKey);
   }
 
   async function tryGatewayRpc(endpoint, body, { timeoutMs = 20_000 } = {}) {
@@ -111,6 +108,12 @@ export function createQqHubMcpServer({
     } catch (err) {
       if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
         return { reached: true, data: { ok: false, error: `Gateway RPC timed out after ${Math.round(timeoutMs / 1000)}s` } };
+      }
+      // A reset or malformed response can occur after QQ has accepted the
+      // message. Only a refused connection proves the gateway did not send.
+      const refused = err?.cause?.code === 'ECONNREFUSED' || err?.code === 'ECONNREFUSED' || err?.message === 'ECONNREFUSED';
+      if (endpoint === '/api/mcp/send' && !refused) {
+        return { reached: true, data: { ok: false, error: 'Delivery unconfirmed. Check history before retrying.' } };
       }
       return { reached: false };
     }
@@ -218,7 +221,14 @@ export function createQqHubMcpServer({
         const msg = typeof memory.resolveMessageAcrossChats === 'function'
           ? memory.resolveMessageAcrossChats(chatKey, args.msg_id, sharedGroupsForChat(chatKey))
           : memory.getMessageByMsgId(chatKey, args.msg_id);
-        return msg ? { ok: true, message: msg } : { ok: false, error: 'Message not found in archive' };
+        if (!msg) return { ok: false, error: 'Message not found in archive' };
+        // Transport-only fields include local paths and signed media URLs.
+        // The image/audio/file actions resolve these inside the gateway.
+        const media = Array.isArray(msg.media) ? msg.media.map((item) => ({
+          type: item?.type, kind: item?.kind, name: item?.name,
+          fileSize: item?.fileSize, duration: item?.duration, text: item?.text,
+        })) : null;
+        return { ok: true, message: { ...msg, media } };
       }
       if (action === 'members') {
         const cards = memory.listMemberCards(chatKey, args.limit ?? 30);
@@ -392,11 +402,29 @@ export function createQqHubMcpServer({
         return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
       }
       if (action === 'upsert_fact') {
+        // Optional provenance in the existing content field keeps the tool
+        // schema stable. Never persist references to a different chat.
+        const text = String(args.content ?? '').trim();
+        const entity = canonicalEntityId(args.entity_id || (args.kind !== 'episode' && args.user_id) || chatKey);
+        const prefix = text.match(/^(?:\[#\d+\]\s*){1,12}/)?.[0] || '';
+        const evidenceSeqs = [...new Set([...prefix.matchAll(/\[#(\d+)\]/g)].map((m) => Number(m[1])))];
+        if (evidenceSeqs.length) {
+          const source = memory.db.prepare('SELECT user_id, is_self FROM messages WHERE chat_key = ? AND seq = ?');
+          const evidence = evidenceSeqs.map((seq) => Number.isSafeInteger(seq) && source.get(chatKey, seq));
+          if (evidence.some((row) => !row)) {
+            return { ok: false, error: 'Use only supporting [#seq] tags from this chat.' };
+          }
+          if (args.kind === 'preference' && /^user:\d+$/.test(entity) &&
+              !evidence.some((row) => !row.is_self && canonicalEntityId(row.user_id) === entity)) {
+            return { ok: false, error: 'A preference needs evidence from that speaker.' };
+          }
+        }
         return memory.upsertFact({
           scope: chatKey,
-          entityId: args.entity_id || chatKey,
+          entityId: entity,
           kind: args.kind || 'fact',
-          content: args.content,
+          content: text.slice(prefix.length),
+          evidenceSeqs,
           salience: args.salience ?? 0.65,
           supersedeId: args.supersede_id || null,
         });
@@ -461,6 +489,9 @@ export function createQqHubMcpServer({
   return {
     server,
     memory,
+    updateConfig(next) {
+      if (isPinnedConfig) currentCfg = next;
+    },
     schemaTokensEst: estimateTokens(JSON.stringify(server.listToolsPayload())),
   };
 }

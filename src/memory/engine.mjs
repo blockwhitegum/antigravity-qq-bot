@@ -59,7 +59,7 @@ function safeTruncate(text, maxChars) {
   return s.slice(0, Math.max(0, cut));
 }
 
-function fingerprintText(scope, entityId, kind, content) {
+export function fingerprintText(scope, entityId, kind, content) {
   const norm = String(content ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
   return crypto
     .createHash('sha1')
@@ -79,12 +79,48 @@ export function normalizeSpeakerId(raw) {
   return s;
 }
 
+// Read all historical spellings without rewriting the user's fact history.
+export function canonicalEntityId(raw) {
+  const id = String(raw ?? '').trim();
+  return /^(?:user:|u)?\d+$/i.test(id) ? 'user:' + normalizeSpeakerId(id) : id;
+}
+
+function entityAliases(id) {
+  const entity = canonicalEntityId(id);
+  if (!/^user:\d+$/.test(entity)) return [entity];
+  const uid = normalizeSpeakerId(entity);
+  return [entity, 'u' + uid, uid];
+}
+
+function placeholders(values) {
+  return values.map(() => '?').join(', ');
+}
+
+// High n-gram similarity alone cannot tell "喜欢" and "不喜欢" apart,
+// or distinguish a changed date, quantity or time from a paraphrase.
+function factQualifiers(content) {
+  return (content.match(/\d+(?:[.:/-]\d+)*|取消|改为|不|没|无|别|禁止|从未|\b(?:not|never|no)\b/gi) || []).join('|');
+}
+
 export class CognitiveMemoryEngine {
   constructor(dbPath, { budgets = {} } = {}) {
     this.dbPath = dbPath;
     this.db = openMemoryDatabase(dbPath);
     this.budgets = { ...DEFAULT_BUDGETS, ...budgets };
-    this._repairLegacyMemberCards();
+    this._write(() => this._repairLegacyMemberCards());
+  }
+
+  _write(operation) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      // isTransaction is absent on early releases of node:sqlite.
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
   }
 
   _repairLegacyMemberCards() {
@@ -159,7 +195,11 @@ export class CognitiveMemoryEngine {
 
   // ── Tier 0 & 2A: Raw Message Ingestion (0 LLM tokens) ─────────────────────
 
-  ingestMessage({
+  ingestMessage(message) {
+    return this._write(() => this._ingestMessage(message));
+  }
+
+  _ingestMessage({
     chatKey,
     msgId = null,
     userId,
@@ -300,7 +340,7 @@ export class CognitiveMemoryEngine {
   }
 
   resolveSharedGroupsForUser(userId, allowedGroupIds = [], { ownerQQ = '' } = {}) {
-    const uid = String(userId ?? '').trim().replace(/^u(?=\d+$)/i, '');
+    const uid = normalizeSpeakerId(userId);
     const allowedKeys = [...new Set(
       (allowedGroupIds || [])
         .map((g) => {
@@ -319,10 +359,10 @@ export class CognitiveMemoryEngine {
         .prepare(
           `SELECT chat_key, MAX(last_seen_ms) AS seen_ms, SUM(msg_count) AS cnt
            FROM member_cards
-           WHERE chat_key IN (${placeholders}) AND user_id IN (?, ?)
+           WHERE chat_key IN (${placeholders}) AND user_id IN (?, ?, ?) AND msg_count > 0
            GROUP BY chat_key`
         )
-        .all(...allowedKeys, uid, `u${uid}`);
+        .all(...allowedKeys, uid, 'u' + uid, 'user:' + uid);
       for (const r of cardRows) {
         presence.set(String(r.chat_key), Math.max(presence.get(String(r.chat_key)) || 0, Number(r.seen_ms) || 1));
       }
@@ -332,10 +372,10 @@ export class CognitiveMemoryEngine {
         .prepare(
           `SELECT chat_key, MAX(ts_ms) AS seen_ms
            FROM messages
-           WHERE chat_key IN (${placeholders}) AND user_id IN (?, ?) AND is_self = 0
+           WHERE chat_key IN (${placeholders}) AND user_id IN (?, ?, ?) AND is_self = 0
            GROUP BY chat_key`
         )
-        .all(...allowedKeys, uid, `u${uid}`);
+        .all(...allowedKeys, uid, 'u' + uid, 'user:' + uid);
       for (const r of msgRows) {
         presence.set(String(r.chat_key), Math.max(presence.get(String(r.chat_key)) || 0, Number(r.seen_ms) || 1));
       }
@@ -355,17 +395,21 @@ export class CognitiveMemoryEngine {
     const keys = [...new Set((chatKeys || []).map((k) => String(k ?? '').trim()).filter(Boolean))];
     if (keys.length === 0) return [];
     const typeSet = new Set((types || ['file']).map((t) => String(t).toLowerCase()));
+    if (!typeSet.size) return [];
+    // Do not let a burst of pictures hide all previously shared files.
+    // The partial index narrows the default search. Parsed types below
+    // still decide whether an attachment is really a file.
+    const fileOnly = typeSet.size === 1 && typeSet.has('file');
     const lim = clamp(limit, 1, 20);
     const placeholders = keys.map(() => '?').join(', ');
     const rows = this.db
       .prepare(
         `SELECT seq, chat_key, msg_id, user_id, sender_name, media_json, ts_ms
          FROM messages
-         WHERE chat_key IN (${placeholders}) AND media_json IS NOT NULL
-         ORDER BY seq DESC
-         LIMIT 80`
+         WHERE chat_key IN (${placeholders}) AND ${fileOnly ? `instr(lower(media_json), '"file"') > 0` : 'media_json IS NOT NULL'}
+         ORDER BY seq DESC`
       )
-      .all(...keys);
+      .iterate(...keys);
 
     const out = [];
     const seen = new Set();
@@ -408,10 +452,14 @@ export class CognitiveMemoryEngine {
   }
 
   markMessagesConsolidated(chatKey, throughSeq, nowMs = Date.now()) {
+    return this._write(() => this._markMessagesConsolidated(chatKey, throughSeq, nowMs));
+  }
+
+  _markMessagesConsolidated(chatKey, throughSeq, nowMs) {
     const key = String(chatKey);
     const seq = Number(throughSeq) || 0;
     this.db
-      .prepare(`UPDATE messages SET consolidated = 1 WHERE chat_key = ? AND seq <= ?`)
+      .prepare(`UPDATE messages SET consolidated = 1 WHERE chat_key = ? AND seq <= ? AND consolidated = 0`)
       .run(key, seq);
     this.db
       .prepare(
@@ -452,7 +500,7 @@ export class CognitiveMemoryEngine {
         return (
           pending >= maxBacklog ||
           (pending >= minNew && idleMs >= quietMs) ||
-          (pending >= 4 && idleMs >= idleTriggerMs)
+          (pending >= 1 && idleMs >= idleTriggerMs)
         );
       })
       .map((r) => ({
@@ -670,7 +718,7 @@ export class CognitiveMemoryEngine {
     let used = 0;
     for (const r of rows) {
       const line = `${r.display_name || r.user_id}(u${r.user_id}): ${r.card_text}`;
-      if (used + line.length + 1 > totalBudget && out.length > 0) break;
+      if (used + line.length + 1 > totalBudget) continue;
       used += line.length + 1;
       out.push({
         userId: r.user_id,
@@ -793,16 +841,21 @@ export class CognitiveMemoryEngine {
     return this._hydrateAffinity(row);
   }
 
-  getAffinitiesForUsers(userIds = []) {
+  getAffinitiesForUsers(userIds = [], { chatKey = null } = {}) {
     const ids = [...new Set((userIds || []).map(normalizeSpeakerId).filter(Boolean))]
       .sort((a, b) => a.localeCompare(b));
     if (ids.length === 0) return [];
-    const out = [];
-    for (const id of ids) {
-      const a = this.getAffinity(id);
-      if (a) out.push(a);
-    }
-    return out;
+    const rows = this.db.prepare(
+      'SELECT a.*, c.display_name AS chat_name FROM user_affinities a ' +
+      'LEFT JOIN member_cards c ON c.user_id = a.user_id AND c.chat_key = ? ' +
+      'WHERE a.user_id IN (' + placeholders(ids) + ')'
+    ).all(chatKey, ...ids);
+    const byId = new Map(rows.map((r) => {
+      const affinity = this._hydrateAffinity(r);
+      if (chatKey) affinity.displayName = r.chat_name || '';
+      return [r.user_id, affinity];
+    }));
+    return ids.map((id) => byId.get(id)).filter(Boolean);
   }
 
   listAffinities(limit = 50) {
@@ -899,7 +952,11 @@ export class CognitiveMemoryEngine {
 
   // ── Tier 2B: Mem0 + Graphiti Bi-Temporal Fact Store ───────────────────────
 
-  upsertFact({
+  upsertFact(fact) {
+    return this._write(() => this._upsertFact(fact));
+  }
+
+  _upsertFact({
     scope,
     entityId = '',
     kind = 'fact',
@@ -912,25 +969,37 @@ export class CognitiveMemoryEngine {
     nowMs = Date.now(),
   }) {
     const scopeStr = String(scope || 'global');
-    const entityStr = String(entityId || '').trim();
+    const entityStr = canonicalEntityId(entityId);
+    const aliases = entityAliases(entityStr);
     const kindStr = MEMORY_KINDS.includes(kind) ? kind : 'fact';
     const text = String(content ?? '').replace(/\s+/g, ' ').trim();
     if (!text) return { ok: false, error: 'Fact content cannot be empty' };
+    if (supersedeId) {
+      const prior = this.db.prepare(
+        'SELECT entity_id FROM memories WHERE id = ? AND scope = ? AND valid_until_ms IS NULL'
+      ).get(String(supersedeId), scopeStr);
+      if (!prior) return { ok: false, error: 'The previous fact must still be active in this chat.' };
+      const person = canonicalEntityId(prior.entity_id);
+      if (/^user:\d+$/.test(person) && person !== entityStr) {
+        return { ok: false, error: 'A correction must keep the original person as entity_id.' };
+      }
+    }
 
     const sal = clamp(salience, 0.05, 1.0);
     const conf = clamp(confidence, 0.1, 1.0);
     const fp = fingerprintText(scopeStr, entityStr, kindStr, text);
-    const ev = Array.isArray(evidenceSeqs) ? evidenceSeqs.map(Number).filter(Number.isFinite) : [];
+    const ev = Array.isArray(evidenceSeqs) ? [...new Set(evidenceSeqs.map(Number).filter(Number.isSafeInteger))].slice(-12) : [];
+    const fingerprints = aliases.map((alias) => fingerprintText(scopeStr, alias, kindStr, text));
 
     // 1) Exact fingerprint dedup among currently valid facts
     const exact = this.db
       .prepare(
         `SELECT id, salience, confidence, evidence_seqs_json
          FROM memories
-         WHERE scope = ? AND fingerprint = ? AND valid_until_ms IS NULL
+         WHERE scope = ? AND fingerprint IN (${placeholders(fingerprints)}) AND valid_until_ms IS NULL
          LIMIT 1`
       )
-      .get(scopeStr, fp);
+      .get(scopeStr, ...fingerprints);
 
     if (exact && !supersedeId) {
       const mergedEv = [...new Set([...JSON.parse(exact.evidence_seqs_json || '[]'), ...ev])].slice(-12);
@@ -950,16 +1019,16 @@ export class CognitiveMemoryEngine {
     if (!supersedeId && entityStr) {
       const peers = this.db
         .prepare(
-          `SELECT id, content, salience, confidence, evidence_seqs_json
+          `SELECT id, content, entity_id, salience, confidence, evidence_seqs_json
            FROM memories
-           WHERE scope = ? AND entity_id = ? AND kind = ? AND valid_until_ms IS NULL
+           WHERE scope = ? AND entity_id IN (${placeholders(aliases)}) AND kind = ? AND valid_until_ms IS NULL
            ORDER BY updated_ms DESC LIMIT 25`
         )
-        .all(scopeStr, entityStr, kindStr);
+        .all(scopeStr, ...aliases, kindStr);
       const incomingVec = buildSparseVector(text);
       for (const p of peers) {
         const sim = sparseCosine(incomingVec, buildSparseVector(p.content));
-        if (sim >= 0.84) {
+        if (sim >= 0.84 && factQualifiers(text) === factQualifiers(p.content)) {
           // Keep the richer / newer phrasing in-place
           const chosen = text.length >= p.content.length ? text : p.content;
           const mergedEv = [...new Set([...JSON.parse(p.evidence_seqs_json || '[]'), ...ev])].slice(-12);
@@ -976,13 +1045,13 @@ export class CognitiveMemoryEngine {
               nowMs,
               nowMs,
               JSON.stringify(mergedEv),
-              fingerprintText(scopeStr, entityStr, kindStr, chosen),
+              fingerprintText(scopeStr, p.entity_id, kindStr, chosen),
               p.id
             );
           this.db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(p.id);
           this.db
             .prepare(`INSERT INTO memories_fts (memory_id, scope, entity_id, kind, fts_tokens) VALUES (?, ?, ?, ?, ?)`)
-            .run(p.id, scopeStr, entityStr, kindStr, indexTextForFts(chosen));
+            .run(p.id, scopeStr, p.entity_id, kindStr, indexTextForFts(chosen));
           return { ok: true, action: 'merged_in_place', id: p.id, similarity: Number(sim.toFixed(3)) };
         }
       }
@@ -1038,7 +1107,11 @@ export class CognitiveMemoryEngine {
   listValidFacts(scope, { entityId = null, kind = null, limit = 30 } = {}) {
     const conds = ['scope = ?', 'valid_until_ms IS NULL'];
     const params = [String(scope)];
-    if (entityId) { conds.push('entity_id = ?'); params.push(String(entityId)); }
+    if (entityId) {
+      const aliases = entityAliases(entityId);
+      conds.push('entity_id IN (' + placeholders(aliases) + ')');
+      params.push(...aliases);
+    }
     if (kind) { conds.push('kind = ?'); params.push(String(kind)); }
     params.push(clamp(limit, 1, 200));
     return this.db
@@ -1053,7 +1126,7 @@ export class CognitiveMemoryEngine {
     return {
       id: r.id,
       scope: r.scope,
-      entityId: r.entity_id,
+      entityId: canonicalEntityId(r.entity_id),
       kind: r.kind,
       content: r.content,
       salience: Number(r.salience),
@@ -1071,6 +1144,13 @@ export class CognitiveMemoryEngine {
 
   // ── Hybrid Cognitive Recall (FTS5 BM25 + Sparse Cosine + Entity + Decay) ──
 
+  invalidatedFacts(ids, scopes) {
+    if (!ids.length || !scopes.length) return [];
+    return this.db.prepare(
+      `SELECT id FROM memories WHERE id IN (${placeholders(ids)}) AND scope IN (${placeholders(scopes)}) AND valid_until_ms IS NOT NULL`
+    ).all(...ids, ...scopes).map((r) => r.id);
+  }
+
   recall({
     chatKey,
     extraScopes = [],
@@ -1079,16 +1159,26 @@ export class CognitiveMemoryEngine {
     kinds = null,
     includeRawMessages = false,
     includeHistorical = false,
+    automatic = false,
+    preferredSpeaker = null,
+    reinforce = !automatic,
     limit = 6,
     maxChars = 1400,
     nowMs = Date.now(),
   }) {
     const scope = String(chatKey);
-    const scopes = [...new Set([scope, ...(Array.isArray(extraScopes) ? extraScopes : []).map((s) => String(s ?? '').trim()).filter(Boolean)])];
+    const shared = scope.startsWith('private:') && Array.isArray(extraScopes)
+      ? extraScopes.map(String).filter((s) => /^group:\d+$/.test(s)) : [];
+    const scopes = [...new Set([scope, ...shared])];
     const scopePlaceholders = scopes.map(() => '?').join(', ');
     const lim = clamp(limit, 1, 20);
     const kindSet = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : null;
-    const entityFilter = userId ? `user:${userId}` : null;
+    const uid = normalizeSpeakerId(userId);
+    const entityFilter = uid ? entityAliases(uid) : [];
+    const entityClause = uid ? 'AND m.entity_id IN (' + placeholders(entityFilter) + ')' : '';
+    const boostedEntity = canonicalEntityId(uid || preferredSpeaker);
+    const kindFilter = kindSet ? [...kindSet].filter((k) => MEMORY_KINDS.includes(k)) : [];
+    const kindClause = kindFilter.length ? 'AND m.kind IN (' + placeholders(kindFilter) + ')' : '';
     const ftsQuery = buildFtsQuery(query);
     const queryVec = buildSparseVector(query);
 
@@ -1102,12 +1192,13 @@ export class CognitiveMemoryEngine {
             `SELECT m.*, bm25(memories_fts) AS bm25_score
              FROM memories_fts f
              JOIN memories m ON m.id = f.memory_id
-             WHERE f.scope IN (${scopePlaceholders}) AND memories_fts MATCH ?
+             WHERE m.scope IN (${scopePlaceholders}) AND memories_fts MATCH ?
+               ${entityClause} ${kindClause}
                ${includeHistorical ? '' : 'AND m.valid_until_ms IS NULL'}
              ORDER BY bm25_score ASC
              LIMIT 35`
           )
-          .all(...scopes, ftsQuery);
+          .all(...scopes, ftsQuery, ...entityFilter, ...kindFilter);
         ftsRows.forEach((r, idx) => {
           candidateMap.set(r.id, { row: r, bm25Rank: idx + 1 });
         });
@@ -1117,16 +1208,16 @@ export class CognitiveMemoryEngine {
     }
 
     // 2) Entity / recent high-salience candidates (ensures recall even with indirect phrasing)
-    const fallbackRows = this.db
+    const fallbackRows = automatic ? [] : this.db
       .prepare(
-        `SELECT * FROM memories
+        `SELECT * FROM memories m
          WHERE scope IN (${scopePlaceholders})
            ${includeHistorical ? '' : 'AND valid_until_ms IS NULL'}
-           ${entityFilter ? 'AND entity_id = ?' : ''}
+           ${entityClause} ${kindClause}
          ORDER BY salience DESC, updated_ms DESC
          LIMIT 40`
       )
-      .all(...(entityFilter ? [...scopes, entityFilter] : scopes));
+      .all(...scopes, ...entityFilter, ...kindFilter);
 
     for (const r of fallbackRows) {
       if (!candidateMap.has(r.id)) {
@@ -1142,8 +1233,9 @@ export class CognitiveMemoryEngine {
       const ageDays = Math.max(0, (nowMs - Number(row.updated_ms)) / 86_400_000);
       const recency = Math.exp(-ageDays / 30);
       const salience = Number(row.salience);
-      const accessBoost = Math.min(0.12, Math.log1p(Number(row.access_count)) * 0.03);
-      const entityBoost = entityFilter && row.entity_id === entityFilter ? 0.22 : 0;
+      const accessBoost = automatic ? 0 : Math.min(0.12, Math.log1p(Number(row.access_count)) * 0.03);
+      const entityBoost = boostedEntity && canonicalEntityId(row.entity_id) === boostedEntity ? 0.14 : 0;
+      const scopeBoost = shared.length > 0 && row.scope === scope ? 0.16 : 0;
       const rrfBm25 = bm25Rank ? 1 / (20 + bm25Rank) : 0; // normalized ~0.047 max
       const lexicalNorm = bm25Rank ? Math.min(1, rrfBm25 * 22) : 0;
       const historicalPenalty = row.valid_until_ms != null ? -0.18 : 0;
@@ -1155,7 +1247,7 @@ export class CognitiveMemoryEngine {
 
       scored.push({
         fact: this._hydrateFact(row),
-        score: Number(score.toFixed(4)),
+        score: Number((score + scopeBoost).toFixed(4)),
         lexical: Number(lexicalNorm.toFixed(3)),
         semantic: Number(semSim.toFixed(3)),
       });
@@ -1166,16 +1258,17 @@ export class CognitiveMemoryEngine {
     // Budgeted packing + spaced-repetition reinforcement
     const facts = [];
     let usedChars = 0;
-    const reinforceStmt = this.db.prepare(
+    const reinforceStmt = reinforce && this.db.prepare(
       `UPDATE memories SET access_count = access_count + 1, last_accessed_ms = ? WHERE id = ?`
     );
 
     for (const item of scored) {
       if (facts.length >= lim) break;
-      const lineLen = item.fact.content.length + 32;
-      if (usedChars + lineLen > maxChars && facts.length > 0) break;
+      const lineLen = item.fact.content.length + item.fact.id.length + item.fact.scope.length +
+        item.fact.entityId.length + item.fact.kind.length + 12;
+      if (usedChars + lineLen > maxChars) continue;
       usedChars += lineLen;
-      reinforceStmt.run(nowMs, item.fact.id);
+      if (reinforceStmt) reinforceStmt.run(nowMs, item.fact.id);
       facts.push({
         id: item.fact.id,
         scope: item.fact.scope !== scope ? item.fact.scope : undefined,
@@ -1198,12 +1291,12 @@ export class CognitiveMemoryEngine {
             `SELECT m.seq, m.chat_key, m.msg_id, m.user_id, m.sender_name, m.content, m.ts_ms
              FROM messages_fts f
              JOIN messages m ON m.seq = f.seq
-             WHERE f.chat_key IN (${scopePlaceholders}) AND messages_fts MATCH ?
-               ${userId ? 'AND f.user_id = ?' : ''}
+             WHERE m.chat_key IN (${scopePlaceholders}) AND messages_fts MATCH ?
+               ${uid ? 'AND m.user_id = ?' : ''}
              ORDER BY bm25(messages_fts) ASC, m.ts_ms DESC
              LIMIT ?`
           )
-          .all(...(userId ? [...scopes, ftsQuery, String(userId), Math.min(8, lim)] : [...scopes, ftsQuery, Math.min(8, lim)]));
+          .all(...scopes, ftsQuery, ...(uid ? [uid] : []), Math.min(8, lim));
 
         rawMessages = msgRows.map((m) => ({
           seq: Number(m.seq),
@@ -1227,14 +1320,19 @@ export class CognitiveMemoryEngine {
   autoRecallForWindow(chatKey, recentMessages = [], { extraScopes = [], nowMs = Date.now() } = {}) {
     const tail = recentMessages.filter((m) => !m.isSelf).slice(-3);
     if (tail.length === 0) return [];
-    const queryText = tail.map((m) => m.content).join(' ').trim();
+    // Newest terms first: a long earlier message otherwise exhausts the
+    // tokenizer's term budget before the user's actual question is seen.
+    const queryText = tail.slice().reverse().map((m) => String(m.content || '')
+      .replace(/@(?:ME|u\d+)\b|\[(?:图片|语音|表情|动画表情|视频)(?::[^\]]*)?\]/gi, ' ')
+      .trim().slice(0, 240)).join(' ').trim();
     if (queryText.length < 2) return [];
     const latestSpeaker = tail[tail.length - 1]?.userId || null;
     const res = this.recall({
       chatKey,
       extraScopes,
       query: queryText,
-      userId: latestSpeaker,
+      preferredSpeaker: latestSpeaker,
+      automatic: true,
       limit: this.budgets.autoRecallMaxItems,
       maxChars: this.budgets.autoRecallMaxChars,
       nowMs,
@@ -1271,8 +1369,8 @@ export class CognitiveMemoryEngine {
     if (keys.length === 0) return [];
     const placeholders = keys.map(() => '?').join(', ');
     const rows = this.db
-      .prepare(`SELECT term, meaning, usage_hint FROM slang WHERE chat_key IN (${placeholders}) ORDER BY confidence DESC LIMIT 80`)
-      .all(...keys);
+      .prepare(`SELECT chat_key, term, meaning, usage_hint FROM slang WHERE chat_key IN (${placeholders}) ORDER BY chat_key = ? DESC, confidence DESC LIMIT 80`)
+      .all(...keys, keys[0]);
     const lower = String(text ?? '').toLowerCase();
     const out = [];
     const seen = new Set();
@@ -1467,6 +1565,27 @@ export class CognitiveMemoryEngine {
       .prepare(`SELECT * FROM episodes WHERE chat_key = ? AND status = 'active' ORDER BY last_active_ms DESC LIMIT 1`)
       .get(String(chatKey));
     return row ? this._hydrateEpisode(row) : null;
+  }
+
+  // One compact cursor per chat, bound to the exact episode and completed
+  // turn. Never infer delivery from wall-clock time or a bot's later echo.
+  getEpisodeCursor(episode) {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('cursor:' + episode.chatKey);
+    if (!row) return null;
+    try {
+      const cursor = JSON.parse(row.value);
+      if (cursor.id === episode.id && cursor.turn === episode.turnCount && Number.isSafeInteger(cursor.seq)) return cursor;
+    } catch {}
+    return null;
+  }
+
+  saveEpisodeCursor(episode, { seq, turn, snapshot }) {
+    this.db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)')
+      .run('cursor:' + episode.chatKey, JSON.stringify({ id: episode.id, seq, turn, snapshot }));
+  }
+
+  clearEpisodeCursor(chatKey) {
+    this.db.prepare('DELETE FROM meta WHERE key = ?').run('cursor:' + chatKey);
   }
 
   isManagedConversation(conversationId) {

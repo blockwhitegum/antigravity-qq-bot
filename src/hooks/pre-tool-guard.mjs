@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // Antigravity PreToolUse defense-in-depth security hook.
-// Guarantees that NO QQ Bot conversation (responder or sleep-time consolidator)
-// can ever execute local shell commands, read/write host files, open browsers,
-// or spawn subagents — even if a group member attempts prompt injection.
+// QQ conversations receive only the tools, scopes and current-turn
+// desktop permissions explicitly allowed by policy.
 // Normal non-QQ Antigravity conversations are untouched (returns {}).
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { allowsChatTool } from '../qq/chat-scope.mjs';
+import { isChatAllowed } from '../qq/onebot-http.mjs';
 import { loadConfig } from '../config.mjs';
 import { openMemoryDatabaseReadOnly } from '../memory/schema.mjs';
 
@@ -52,6 +53,8 @@ function extractChatKeyFromInput(lastInput) {
   if (protoMatch) return protoMatch[1];
   const deltaMatch = /^\[DELTA chat=((?:group|private):\d+)/.exec(lastInput);
   if (deltaMatch) return deltaMatch[1];
+  const consolidation = /^\[SLEEP_TIME_CONSOLIDATION chat_key=((?:group|private):\d+)\]/.exec(lastInput);
+  if (consolidation) return consolidation[1];
   return '';
 }
 
@@ -188,11 +191,19 @@ export function isSafeOffloadedStepMediaRead(payload) {
   return false;
 }
 
+function parseArgs(args) {
+  let parsed = args;
+  for (let i = 0; i < 2 && typeof parsed === 'string'; i++) {
+    try { parsed = JSON.parse(parsed); } catch { return null; }
+  }
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+}
+
 function extractBareToolName(toolName, toolArgs) {
   const name = String(toolName ?? '').trim();
   if (name === 'call_mcp_tool') {
-    const srv = String(toolArgs?.ServerName ?? toolArgs?.serverName ?? '').trim();
-    const t = String(toolArgs?.ToolName ?? toolArgs?.toolName ?? '').trim();
+    const srv = unwrapStringArg(toolArgs?.ServerName ?? toolArgs?.serverName);
+    const t = unwrapStringArg(toolArgs?.ToolName ?? toolArgs?.toolName);
     return { isMcp: true, server: srv, tool: t };
   }
   // Eager plugin MCP tool formats: mcp_<plugin>_<server>_<tool> or mcp__<server>__<tool>
@@ -242,6 +253,7 @@ export function evaluatePreToolUse(
   payload,
   {
     managedInfo = { managed: false },
+    config = null,
     allowWebSearch = false,
     allowBrowser = false,
     allowComputerUse = false,
@@ -269,7 +281,14 @@ export function evaluatePreToolUse(
     return {};
   }
 
-  const effectiveChatKey = String(managedInfo?.chatKey || extractChatKeyFromInput(lastInput) || '').trim();
+  const effectiveChatKey = String(managedInfo?.chatKey || extractChatKeyFromInput(lastInput) || '').trim()
+    .replace(/^consolidate:/, '');
+  if (managedInfo.managed && managedInfo.status && managedInfo.status !== 'active') {
+    return { decision: 'deny', reason: 'QQ Bot session has ended.' };
+  }
+  if (config && !isChatAllowed(config, effectiveChatKey)) {
+    return { decision: 'deny', reason: 'QQ Bot source chat is no longer allowed.' };
+  }
   const canUseCua = isComputerUseAuthorizedForSession({
     looksLikeConsolidator,
     allowComputerUse,
@@ -282,35 +301,26 @@ export function evaluatePreToolUse(
 
   const toolCall = payload?.toolCall ?? {};
   const rawName = String(toolCall.name ?? '');
-  const args = toolCall.args ?? {};
+  const args = parseArgs(toolCall.args ?? {});
+  if (!args) return { decision: 'deny', reason: 'Malformed tool arguments.' };
   const parsed = extractBareToolName(rawName, args);
 
   if (parsed.isMcp && ALLOWED_MCP_SERVERS.has(parsed.server)) {
     const allowSet = looksLikeConsolidator ? ALLOWED_CONSOLIDATOR_TOOLS : ALLOWED_QQ_TOOLS;
     if (allowSet.has(parsed.tool)) {
-      // Cross-group privacy guard in non-owner DM sessions
-      const cleanOwner = String(ownerQQ ?? '').trim();
-      const targetChatKey = String(args?.chat_key ?? args?.Arguments?.chat_key ?? '').trim();
-      if (
-        !looksLikeConsolidator &&
-        effectiveChatKey.startsWith('private:') &&
-        effectiveChatKey !== `private:${cleanOwner}` &&
-        targetChatKey.startsWith('group:')
-      ) {
-        if (Array.isArray(allowedSharedGroups) && !allowedSharedGroups.includes(targetChatKey)) {
-          return {
-            decision: 'deny',
-            reason: `QQ Bot privacy boundary: '${effectiveChatKey}' is not authorized to access '${targetChatKey}'.`,
-          };
-        }
-        const mutAction = String(args?.action ?? args?.Arguments?.action ?? '').trim();
-        if (parsed.tool === 'memory_mutate' && mutAction === 'set_core_block') {
-          return {
-            decision: 'deny',
-            reason: `QQ Bot privacy boundary: non-owner DM cannot overwrite group_core for '${targetChatKey}'.`,
-          };
-        }
+      const nested = rawName === 'call_mcp_tool';
+      const actual = nested ? parseArgs(args.Arguments ?? args.arguments ?? {}) : args;
+      if (!actual) return { decision: 'deny', reason: 'Malformed MCP arguments.' };
+      const target = unwrapStringArg(actual.chat_key ?? args.chat_key);
+      if (parsed.tool === 'qq_send' && actual.image_shot && !canUseCua) {
+        return { decision: 'deny', reason: 'A desktop screenshot requires an active Owner authorization.' };
       }
+      // The MCP schema itself requires chat_key. An omitted argument in a
+      // preflight does not authorize any other scope.
+      if (!allowsChatTool({
+        source: effectiveChatKey, target: target || effectiveChatKey, tool: parsed.tool,
+        config, sharedGroups: allowedSharedGroups, consolidating: looksLikeConsolidator,
+      })) return { decision: 'deny', reason: 'QQ Bot chat access denied for this session.' };
       return { decision: 'allow' };
     }
     return {
@@ -336,7 +346,7 @@ export function evaluatePreToolUse(
   }
 
   if (!looksLikeConsolidator && rawName === 'invoke_subagent') {
-    const subType = String(args?.TypeName ?? args?.typeName ?? '').trim();
+    const subType = unwrapStringArg(args?.TypeName ?? args?.typeName);
     if (allowBrowser && subType === 'browser') {
       return { decision: 'allow' };
     }
@@ -385,7 +395,7 @@ export function loadGuardDbStateReadOnly(
     if (convId) {
       try {
         const row = db
-          .prepare(`SELECT id, chat_key, status FROM episodes WHERE conversation_id = ? LIMIT 1`)
+          .prepare(`SELECT id, chat_key, status FROM episodes WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT 1`)
           .get(convId);
         if (row) {
           managedInfo = { managed: true, episodeId: row.id, chatKey: row.chat_key, status: row.status };
@@ -438,15 +448,15 @@ export function loadGuardDbStateReadOnly(
           let found = false;
           try {
             const mc = db
-              .prepare(`SELECT 1 FROM member_cards WHERE chat_key = ? AND user_id = ? LIMIT 1`)
-              .get(grpKey, dmUid);
+              .prepare(`SELECT 1 FROM member_cards WHERE chat_key = ? AND user_id IN (?, ?, ?) AND msg_count > 0 LIMIT 1`)
+              .get(grpKey, dmUid, 'u' + dmUid, 'user:' + dmUid);
             if (mc) found = true;
           } catch {}
           if (!found) {
             try {
               const msg = db
-                .prepare(`SELECT 1 FROM messages WHERE chat_key = ? AND user_id = ? LIMIT 1`)
-                .get(grpKey, dmUid);
+                .prepare(`SELECT 1 FROM messages WHERE chat_key = ? AND user_id IN (?, ?, ?) AND is_self = 0 LIMIT 1`)
+                .get(grpKey, dmUid, 'u' + dmUid, 'user:' + dmUid);
               if (msg) found = true;
             } catch {}
           }
@@ -486,8 +496,9 @@ async function runCli() {
   let cuaGrant = null;
   let allowedSharedGroups = null;
   let dataDir = '';
+  let cfg = null;
   try {
-    const cfg = loadConfig();
+    cfg = loadConfig();
     allowWebSearch = cfg.runtime?.allowWebSearch === true;
     allowBrowser = cfg.runtime?.allowBrowser === true;
     allowComputerUse = cfg.runtime?.allowComputerUse === true;
@@ -497,7 +508,7 @@ async function runCli() {
     const dbState = loadGuardDbStateReadOnly(cfg._meta.dbPath, {
       conversationId: payload?.conversationId,
       lastUserInput: payload?.lastUserInput,
-      allowGroups: cfg.allow?.groups || [],
+      allowGroups: (cfg.allow?.groups || []).filter((g) => isChatAllowed(cfg, 'group:' + g)),
       ownerQQ,
     });
     managedInfo = dbState.managedInfo;
@@ -508,6 +519,7 @@ async function runCli() {
   }
 
   const decision = evaluatePreToolUse(payload, {
+    config: cfg,
     managedInfo,
     allowWebSearch,
     allowBrowser,

@@ -60,6 +60,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     allowBrowser: true,
     allowComputerUse: false,
     computerUseAllowOwnerGroupAt: true,
+    // Preserve owner-only, read-only access to explicitly allowed DMs.
+    // False keeps every DM separate, including the owner's.
+    ownerReadOtherDms: true,
     keepDisplayAwake: false,
     responderProfile: 'qq-responder',
     consolidatorProfile: 'qq-consolidator',

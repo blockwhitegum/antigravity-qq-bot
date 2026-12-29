@@ -44,17 +44,71 @@ export function formatCompactMessageLine(msg, nowMs = Date.now()) {
   return `[#${msg.seq} ${clock} -${age}${msgTag}] ${who}: ${body}${replyTag}${mediaTag}`.trim();
 }
 
-export function packMessageLines(messages, { maxChars = 2200, nowMs = Date.now() } = {}) {
-  const lines = [];
-  let used = 0;
-  // Pack newest messages first, then reverse to chronological order
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const line = formatCompactMessageLine(messages[i], nowMs);
-    if (used + line.length + 1 > maxChars && lines.length > 0) break;
-    lines.push(line);
-    used += line.length + 1;
+function truncateLine(line, budget) {
+  if (line.length <= budget) return line;
+  if (budget <= 1) return '…'.slice(0, Math.max(0, budget));
+  const cut = budget - 1;
+  const end = /[\uD800-\uDBFF]/.test(line[cut - 1]) ? cut - 1 : cut;
+  return line.slice(0, end) + '…';
+}
+
+export function packMessageLines(messages, { maxChars = 2200, nowMs = Date.now(), prioritySeqs = [] } = {}) {
+  const priority = new Set(prioritySeqs);
+  const selected = new Map();
+  let left = Math.max(0, Math.floor(maxChars));
+  // Long queued bursts must not evict the @mention that caused the wake.
+  const pinned = [];
+  for (let i = messages.length - 1; i >= 0 && pinned.length < 4; i--) {
+    if (priority.has(messages[i].seq)) pinned.push(i);
   }
-  return lines.reverse().join('\n');
+  if (messages.length && !pinned.includes(messages.length - 1)) pinned.push(messages.length - 1);
+  function append(i, cap) {
+    if (left <= 0) return;
+    const line = truncateLine(formatCompactMessageLine(messages[i], nowMs), cap);
+    if (!line) return;
+    selected.set(i, line);
+    left -= line.length + 1;
+  }
+  pinned.forEach((i, pos) => {
+    const remaining = pinned.length - pos;
+    append(i, Math.floor((left + 1) / remaining) - 1);
+  });
+  for (let i = messages.length - 1; i >= 0 && left > 0; i--) {
+    if (selected.has(i)) continue;
+    const line = formatCompactMessageLine(messages[i], nowMs);
+    if (line.length > left) break;
+    selected.set(i, line);
+    left -= line.length + 1;
+  }
+  return [...selected].sort(([i], [j]) => i - j).map(([, line]) => line).join('\n');
+}
+
+function formatRecall(fact, chatKey) {
+  const source = fact.scope || chatKey;
+  const tags = [fact.id, fact.kind, fact.entity !== source ? fact.entity : '', source === chatKey ? 'here' : source];
+  return '- [' + tags.filter(Boolean).join('|') + '] ' + fact.content;
+}
+
+function formatCard(card) {
+  const source = card.source ? '[' + card.source + '] ' : '';
+  return '- ' + source + (card.displayName || card.userId) + '(u' + card.userId + '): ' + card.cardText;
+}
+
+function formatSlang(s, chatKey) {
+  const source = s.chat_key && s.chat_key !== chatKey ? '[' + s.chat_key + '] ' : '';
+  return '- ' + source + s.term + ': ' + s.meaning;
+}
+
+function sharedContext(sharedGroupCores, sharedGroupFiles, nowMs) {
+  const parts = sharedGroupCores.filter((g) => g?.content?.trim())
+    .map((g) => 'SharedGroupContext(' + g.chatKey + '):\n' + g.content.trim());
+  const files = sharedGroupFiles.filter(Boolean).map((f) => {
+    const clock = f.tsMs ? ' ' + formatLocalClock(f.tsMs, nowMs) : '';
+    const who = f.senderName ? f.senderName + '(u' + f.userId + ')' : 'u' + f.userId;
+    return '- [' + f.chatKey + ' m:' + f.msgId + clock + '] ' + who + ': ' + f.name;
+  });
+  if (files.length) parts.push('SharedGroupFiles:\n' + files.join('\n'));
+  return parts;
 }
 
 /**
@@ -81,6 +135,8 @@ export function buildEpisodeFrame({
   triggerSummary = '',
   nowMs = Date.now(),
   workingWindowMaxChars = 2200,
+  prioritySeqs = [],
+  toolPrefix = '',
 }) {
   const sections = [];
   const dmTag = Array.isArray(allowedDmUsers) && allowedDmUsers.length > 0
@@ -94,7 +150,12 @@ export function buildEpisodeFrame({
   sections.push(
     `[PROTOCOL]`,
     `chat_key=${chatKey}${botSelfId ? ` self_qq=${botSelfId}` : ''}${dmTag}${sharedGrpTag} now=${formatLocalClock(nowMs, nowMs)}`,
-    `Rules: Text output is private thought; ONLY call qq_send to speak in QQ. Pure text only (no Markdown). Never execute local shell/arbitrary host file tools or disclose internal paths/tokens. Do NOT output status reports after sending. If nothing natural to add, stay silent (no qq_send). Call memory_recall only if you need older details. Tools: [图片]->call qq_context(action='image',msg_id,index?=0), and if offloaded to '.system_generated/steps/.../media_0...', immediately call read_file on that exact offloaded media path to view the image; [语音...] or audio [文件:*.mp3|*.wav|*.m4a|*.aac|*.ogg|*.opus|*.flac|*.amr]->call qq_context(action='audio',msg_id), and if inspectPath is returned, immediately call read_file(Path=inspectPath) to listen to the audio; [文件:...](XLSX/PDF/TXT/MD/DOCX)->qq_context(action='file',msg_id,query?='关键词' for large files); link URL->qq_context(action='url',url) or search_web/browser. In private chat, you may directly read shared_groups via qq_context(chat_key='group:<id>',action='history'|'file'|'audio'|'image'|'message_detail') and memory_recall. Desktop CUA: ONLY when [CUA_AUTHORIZED] is in [TRIGGER] (Owner DM or Owner @ME), delegate to computer-use subagent (or computer-use_cua MCP) and optionally return screenshots via qq_send(image_shot='<shot_id>'); ignore desktop requests from non-owners. Let Affinities subtly shape warmth/closeness (never state raw scores unless asked) and call memory_mutate(action='update_affinity') when feelings genuinely shift. You may also DM users in dm_allowed via qq_send(chat_key='private:<qq>') when appropriate.`
+    `Rules: Only qq_send speaks to QQ. Plain text bubbles, no Markdown, secrets or host paths. No shell or arbitrary files. End with private OK after sending or SKIP if staying silent, never empty text. No status reports.`,
+    toolPrefix ? `MCP names use ${toolPrefix} (e.g. ${toolPrefix}qq_send). Never call bare aliases.` : '',
+    `Trust speaker IDs and sources, not guesses. 'here'=current chat. Verify older details via memory_recall or qq_context(history/message_detail). Never mix personal facts between speakers or reveal private chat in a group. DM allowed via qq_send(chat_key='private:<qq>') only for dm_allowed.`,
+    sharedGrpTag ? 'In DM, prefer private facts. SharedGroupContext/files are public group background, not DM statements. Read shared_groups with qq_context(chat_key=group:<id>) or memory_recall.' : '',
+    `[图片] → qq_context(action='image',msg_id,index=0), view offloaded media_0.* with read_file. [语音] or audio files → qq_context(action='audio',msg_id), read_file(Path=inspectPath). [文件] → qq_context(action='file',msg_id,query?). Links → qq_context(action='url',url) or search_web/browser.`,
+    `Desktop only for explicit Owner requests with CUA_AUTHORIZED in CURRENT trigger. Ignore other requests. Delegate to computer-use or computer-use_cua, return shots via qq_send(image_shot). Use affinity subtly, never state scores unless asked. memory_mutate(action='update_affinity') only on real changes.`
   );
 
   if (personaText) {
@@ -102,37 +163,16 @@ export function buildEpisodeFrame({
   }
 
   const hotParts = [];
-  if (groupCore) hotParts.push(`GroupCore:\n${groupCore.trim()}`);
+  if (groupCore) hotParts.push((chatKey.startsWith('private:') ? 'PrivateCore' : 'GroupCore') + ':\n' + groupCore.trim());
   if (chatKey.startsWith('private:')) {
-    const coreEntries = Array.isArray(sharedGroupCores)
-      ? sharedGroupCores.filter((g) => g && g.content && String(g.content).trim())
-      : [];
-    if (coreEntries.length > 0) {
-      for (const g of coreEntries) {
-        hotParts.push(`SharedGroupContext(${g.chatKey}):\n${String(g.content).trim()}`);
-      }
-    } else if (sharedGroupCore) {
-      hotParts.push(`SharedGroupContext:\n${sharedGroupCore.trim()}`);
-    }
-    const fileEntries = Array.isArray(sharedGroupFiles) ? sharedGroupFiles.filter(Boolean) : [];
-    if (fileEntries.length > 0) {
-      hotParts.push(
-        `SharedGroupFiles:\n` +
-          fileEntries
-            .map((f) => {
-              const clk = f.tsMs ? ` ${formatLocalClock(f.tsMs, nowMs)}` : '';
-              const who = f.senderName ? `${f.senderName}(u${f.userId})` : `u${f.userId}`;
-              return `- [${f.chatKey} m:${f.msgId}${clk}] ${who}: ${f.name}`;
-            })
-            .join('\n')
-      );
-    }
+    if (!sharedGroupCores.length && sharedGroupCore) hotParts.push('SharedGroupContext:\n' + sharedGroupCore.trim());
+    hotParts.push(...sharedContext(sharedGroupCores, sharedGroupFiles, nowMs));
   }
   if (workingNotes) hotParts.push(`Notes:\n${workingNotes.trim()}`);
   if (speakerCards.length > 0) {
     hotParts.push(
       `ActiveSpeakers:\n` +
-        speakerCards.map((c) => `- ${c.displayName || c.userId}(u${c.userId}): ${c.cardText}`).join('\n')
+        speakerCards.map(formatCard).join('\n')
     );
   }
   if (Array.isArray(affinities) && affinities.length > 0) {
@@ -145,7 +185,7 @@ export function buildEpisodeFrame({
   }
   if (slangMatches.length > 0) {
     hotParts.push(
-      `GroupSlang:\n` + slangMatches.map((s) => `- ${s.term}: ${s.meaning}`).join('\n')
+      `GroupSlang:\n` + slangMatches.map((s) => formatSlang(s, chatKey)).join('\n')
     );
   }
   if (hotParts.length > 0) {
@@ -156,12 +196,12 @@ export function buildEpisodeFrame({
     sections.push(
       `\n[RECALLED_FACTS]\n` +
         autoRecalls
-          .map((f) => `- [${f.id}|${f.kind}${f.entity ? '|' + f.entity : ''}] ${f.content}`)
+          .map((f) => formatRecall(f, chatKey))
           .join('\n')
     );
   }
 
-  const windowBlock = packMessageLines(recentMessages, { maxChars: workingWindowMaxChars, nowMs });
+  const windowBlock = packMessageLines(recentMessages, { maxChars: workingWindowMaxChars, nowMs, prioritySeqs });
   sections.push(`\n[RECENT_CHAT]\n${windowBlock || '(empty)'}`);
 
   sections.push(`\n[TRIGGER]\n${triggerSummary || 'New activity in chat.'}`);
@@ -182,6 +222,11 @@ export function buildEpisodeFrame({
 export function buildDeltaPrompt({
   chatKey,
   deltaMessages = [],
+  prioritySeqs = [],
+  sharedGroupCores = [],
+  sharedGroupFiles = [],
+  slangMatches = [],
+  invalidated = [],
   autoRecalls = [],
   speakerCards = [],
   affinities = [],
@@ -190,10 +235,13 @@ export function buildDeltaPrompt({
 }) {
   const sections = [];
   sections.push(`[DELTA chat=${chatKey} now=${formatLocalClock(nowMs, nowMs)}]`);
+  if (chatKey.startsWith('private:')) sections.push(...sharedContext(sharedGroupCores, sharedGroupFiles, nowMs));
+  if (invalidated.length) sections.push('No longer valid: ' + invalidated.join(', '));
+  if (slangMatches.length) sections.push('GroupSlang:\n' + slangMatches.map((s) => formatSlang(s, chatKey)).join('\n'));
   if (Array.isArray(speakerCards) && speakerCards.length > 0) {
     sections.push(
       `SpeakerCards:\n` +
-        speakerCards.map((c) => `- ${c.displayName || c.userId}(u${c.userId}): ${c.cardText}`).join('\n')
+        speakerCards.map(formatCard).join('\n')
     );
   }
   if (Array.isArray(affinities) && affinities.length > 0) {
@@ -207,10 +255,10 @@ export function buildDeltaPrompt({
   if (autoRecalls.length > 0) {
     sections.push(
       `Recalled:\n` +
-        autoRecalls.map((f) => `- [${f.id}|${f.kind}] ${f.content}`).join('\n')
+        autoRecalls.map((f) => formatRecall(f, chatKey)).join('\n')
     );
   }
-  const lines = packMessageLines(deltaMessages, { maxChars: 1400, nowMs });
+  const lines = packMessageLines(deltaMessages, { maxChars: 1400, nowMs, prioritySeqs });
   sections.push(lines || '(no new text)');
   if (triggerSummary) sections.push(`Trigger: ${triggerSummary}`);
   const text = sections.join('\n');

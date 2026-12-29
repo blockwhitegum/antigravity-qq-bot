@@ -35,14 +35,15 @@
   },
   "runtime": {
     "mode": "antigravity",
-    "model": "gemini-helium-high",
+    "model": "gemini-helium-low",
     "consolidatorModel": "gemini-helium-medium",
+    "ownerReadOtherDms": true,
     "responderProfile": "qq-responder",
     "consolidatorProfile": "qq-consolidator",
     "fallbackWithoutProfile": true,
     "maxEpisodeTurns": 6,
-    "episodeIdleMs": 720000,
-    "turnTimeoutMs": 120000,
+    "episodeIdleMs": 270000,
+    "turnTimeoutMs": 180000,
     "archiveRetiredEpisodes": true,
     "directLlm": {
       "provider": "openai-compatible",

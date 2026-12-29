@@ -45,6 +45,12 @@ export function openMemoryDatabase(dbPath) {
       ON messages(chat_key, msg_id);
     CREATE INDEX IF NOT EXISTS idx_messages_unconsolidated
       ON messages(chat_key, consolidated, seq);
+    CREATE INDEX IF NOT EXISTS idx_messages_pending
+      ON messages(chat_key, ts_ms) WHERE consolidated = 0;
+    CREATE INDEX IF NOT EXISTS idx_messages_participant
+      ON messages(chat_key, user_id, ts_ms DESC) WHERE is_self = 0;
+    CREATE INDEX IF NOT EXISTS idx_messages_with_files
+      ON messages(chat_key, seq DESC) WHERE instr(lower(media_json), '"file"') > 0;
 
     -- CJK-tokenized FTS5 index over raw messages
     CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
