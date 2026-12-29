@@ -28,11 +28,19 @@ export function copyRecursive(src, dst, { excludeNames = new Set() } = {}) {
     if (entry.isDirectory()) {
       copyRecursive(srcPath, dstPath, { excludeNames });
     } else {
-      fs.copyFileSync(srcPath, dstPath);
+      const mode = fs.statSync(srcPath).mode & 0o777;
+      if (fs.existsSync(dstPath) && fs.readFileSync(srcPath).equals(fs.readFileSync(dstPath))) {
+        if ((fs.statSync(dstPath).mode & 0o777) !== mode && process.platform !== 'win32') fs.chmodSync(dstPath, mode);
+        continue;
+      }
+      const temp = dstPath + '.tmp-' + crypto.randomUUID();
       try {
-        const mode = fs.statSync(srcPath).mode & 0o777;
-        fs.chmodSync(dstPath, mode);
-      } catch {}
+        fs.copyFileSync(srcPath, temp, fs.constants.COPYFILE_EXCL);
+        try { fs.chmodSync(temp, mode); } catch {}
+        fs.renameSync(temp, dstPath);
+      } finally {
+        fs.rmSync(temp, { force: true });
+      }
     }
   }
 }
@@ -203,36 +211,51 @@ export function ensureCuaHelperBinary(
   return { helperBinary: binPath, helperRebuilt: true, adoptedExisting: false };
 }
 
+// Pin paths and validate away from the live plugin directory. Re-running
+// the installer should never rewrite an unchanged watcher or launcher.
+function syncPreparedPlugin(destination, prepare) {
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-plugin-'));
+  try {
+    const result = prepare(stage);
+    copyRecursive(stage, destination);
+    return result;
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
 export function installQqAgentPlugin({
   srcPluginDir = SRC_PLUGIN_DIR,
   targetPluginDir = TARGET_PLUGIN_DIR,
   workspaceRoot = PROJECT_ROOT,
   nodeBin = resolveNodeBinary(),
 } = {}) {
-  copyRecursive(srcPluginDir, targetPluginDir, { excludeNames: new Set(['.DS_Store']) });
-  pinNodeBinaryInInstalledPlugin(targetPluginDir, nodeBin);
+  const validated = syncPreparedPlugin(targetPluginDir, (stage) => {
+    copyRecursive(srcPluginDir, stage, { excludeNames: new Set(['.DS_Store']) });
+    pinNodeBinaryInInstalledPlugin(stage, nodeBin);
 
-  // Thin launchers delegating directly to the workspace source modules
-  writeWrapper(
-    path.join(targetPluginDir, 'scripts', 'run-mcp.mjs'),
-    path.join(workspaceRoot, 'src', 'mcp', 'server.mjs'),
-    '',
-    workspaceRoot
-  );
-  writeWrapper(
-    path.join(targetPluginDir, 'scripts', 'run-pre-tool-guard.mjs'),
-    path.join(workspaceRoot, 'src', 'hooks', 'pre-tool-guard.mjs'),
-    '',
-    workspaceRoot
-  );
-  writeWrapper(
-    path.join(targetPluginDir, 'sidecars', 'qq-gateway', 'run-gateway.mjs'),
-    path.join(workspaceRoot, 'src', 'gateway', 'cli.mjs'),
-    `if (process.argv.length <= 2) process.argv.push('start');`,
-    workspaceRoot
-  );
+    // Thin launchers delegating directly to the workspace source modules
+    writeWrapper(
+      path.join(stage, 'scripts', 'run-mcp.mjs'),
+      path.join(workspaceRoot, 'src', 'mcp', 'server.mjs'),
+      '',
+      workspaceRoot
+    );
+    writeWrapper(
+      path.join(stage, 'scripts', 'run-pre-tool-guard.mjs'),
+      path.join(workspaceRoot, 'src', 'hooks', 'pre-tool-guard.mjs'),
+      '',
+      workspaceRoot
+    );
+    writeWrapper(
+      path.join(stage, 'sidecars', 'qq-gateway', 'run-gateway.mjs'),
+      path.join(workspaceRoot, 'src', 'gateway', 'cli.mjs'),
+      `if (process.argv.length <= 2) process.argv.push('start');`,
+      workspaceRoot
+    );
 
-  const validated = validateManifest(targetPluginDir);
+    return validateManifest(stage);
+  });
   return {
     pluginName: validated.manifest.name,
     installDir: targetPluginDir,
@@ -255,9 +278,12 @@ export function installComputerUsePlugin({
   platform = process.platform,
 } = {}) {
   // Never rm -rf targetCuaDir; overwrite source files only and preserve bin/ & shots/
-  copyRecursive(srcCuaDir, targetCuaDir, { excludeNames: CUA_COPY_EXCLUDES });
+  syncPreparedPlugin(targetCuaDir, (stage) => {
+    copyRecursive(srcCuaDir, stage, { excludeNames: CUA_COPY_EXCLUDES });
+    pinNodeBinaryInCuaPlugin(stage, nodeBin, workspaceRoot);
+    validateCuaManifest(stage);
+  });
   fs.mkdirSync(path.join(targetCuaDir, 'shots'), { recursive: true });
-  pinNodeBinaryInCuaPlugin(targetCuaDir, nodeBin, workspaceRoot);
   const helperInfo = ensureCuaHelperBinary(srcCuaDir, targetCuaDir, { forceRebuild, platform });
   validateCuaManifest(targetCuaDir);
 

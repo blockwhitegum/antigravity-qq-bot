@@ -48,6 +48,24 @@ test('installComputerUsePlugin validates manifests and pins nodeBinary in target
   }
 });
 
+test('Repeat installs leave the installed sidecar, hooks, MCP and native plugin unchanged', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-install-repeat-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const targetPluginDir = path.join(dir, 'qq-agent');
+  const targetCuaDir = path.join(dir, 'computer-use');
+  const args = { targetPluginDir, targetCuaDir, platform: 'linux', nodeBin: process.execPath };
+  installPlugins(args);
+  const files = fs.readdirSync(dir, { recursive: true }).map((f) => path.join(dir, f)).filter((f) => fs.statSync(f).isFile());
+  for (const file of files) fs.utimesSync(file, 100000, 100000);
+  const agent = path.join(targetPluginDir, 'agents', 'qq-responder.md');
+  fs.writeFileSync(agent, 'old');
+  installPlugins(args);
+  assert.equal(computeFileSha256(agent), computeFileSha256(path.join(SRC_PLUGIN_DIR, 'agents', 'qq-responder.md')));
+  for (const file of files) {
+    if (file !== agent) assert.equal(fs.statSync(file).mtimeMs, 100000000, path.relative(dir, file));
+  }
+});
+
 test('installPlugins preserves existing shots/ and adopts existing MacCuaHelper with zero binary modification', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cua-install-adopt-'));
   const targetQqDir = path.join(tmpRoot, 'qq-agent');
