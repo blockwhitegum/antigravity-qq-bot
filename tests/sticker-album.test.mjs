@@ -36,8 +36,8 @@ function fixture(t) {
   fs.mkdirSync(path.dirname(localPath), { recursive: true });
   fs.writeFileSync(localPath, gif);
   const item = { type: 'image', summary: '[动画表情]', localPath, md5: md5(gif) };
-  const msg = { chatKey: group, msgId: 'fake', userId, content: '哈哈哈哈', media: [item], tsMs: nowMs };
-  msg.seq = memory.ingestMessage(msg).seq;
+  const msg = { chatKey: group, msgId: 'fake', userId, content: '哈哈哈哈', tsMs: nowMs };
+  msg.seq = memory.ingestMessage({ ...msg, media: [item] }).seq;
   const root = async () => {
     const { host, port } = await gw.controlServer.start();
     config.control.port = port;
@@ -166,9 +166,13 @@ test('no offer for serious contexts, ordinary chatter, proactive or simulation g
   const { id } = await ready(f);
   const { album, msg, memory, config } = f;
   album.end(group);
-  for (const content of ['哈哈我住院了', '笑死了帮我查报错', '别再发搞笑表情包', '好嘞，认真一点', '今天天气真好']) {
+  for (const content of ['哈哈我住院了', '笑死了帮我查报错', '别再发搞笑表情包', '好嘞，认真一点', '今天天气真好',
+    '斗图够了', '不斗图了', '为什么发这张搞笑表情包', '哈哈哈这段副歌音准如何', '嘿嘿帮我查书']) {
     assert.equal(reactionIntent([{ content }]), null);
   }
+  assert.equal(reactionIntent([{ content: '哈哈哈哈', media: [f.item] }]), null);
+  assert.equal(reactionIntent([{ userId, content: '笑死' }, { userId: '100000002', content: '嗯嗯' }]), null);
+  assert.ok(reactionIntent([{ content: '能不能给我发个哭泣的表情包' }]).explicit);
   const frame = resolveChatFrame(memory, config, { chatKey: group });
   const pack = (extra) => packChatTurn(memory, config, frame, { recentMessages: [msg], nowMs, ...extra }).text;
   assert.ok(!pack({}).includes(id));
@@ -263,7 +267,7 @@ test('background receipt collection and wake lifetime survive failed model turns
   album.configure({ collect: true });
   gw.router.handleIncomingMessage = () => ({ accepted: false });
   gw.onebotHttp.call = async () => ({});
-  gw.onebotWs.emit('message', { ...msg, msgId: 'new' });
+  gw.onebotWs.emit('message', { ...msg, msgId: 'new', media: memory.getMessageByMsgId(group, 'fake').media });
   for (let n = 0; n < 60 && !album.list().length; n++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(album.list().length, 1);
   const { id } = album.list()[0];
@@ -273,7 +277,8 @@ test('background receipt collection and wake lifetime survive failed model turns
     assert.ok(packChatTurn(memory, config, frame, args).text.includes(id));
     throw Error('Stopped for test');
   };
-  const incoming = memory.getMessageByMsgId(group, 'new');
+  memory.ingestMessage({ chatKey: group, userId, msgId: 'later', content: '哈哈哈' });
+  const incoming = memory.getMessageByMsgId(group, 'later');
   await assert.rejects(gw._runWake(group, { reasons: ['at'], batch: [incoming], wakeMs: nowMs }), /Stopped for test/);
   assert.equal(album.turns.has(group), false);
   assert.equal((await album.deliver(group, id, () => assert.fail())).ok, false);

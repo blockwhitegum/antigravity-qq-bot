@@ -127,7 +127,8 @@ export function packChatTurn(memory, config, frame, {
     toolPrefix: config.runtime?.mode === 'antigravity' ? 'mcp_qq-agent_qq-hub_' : '',
     ...frame, sharedGroupCores, sharedGroupFiles, speakerCards, affinities, slangMatches,
     autoRecalls, invalidated, nowMs, bookExcerpts,
-    triggerSummary: [triggerSummary, focus.hint, listeningCue(focus.human, config.runtime?.mode), stickerHint].filter(Boolean).join('\n'),
+    triggerSummary: [triggerSummary, focus.hint, incomingSeqs?.length ? listeningCue(focus.human, config.runtime?.mode) : '',
+      stickerHint].filter(Boolean).join('\n'),
     windowBlock: window.text,
   };
   const prompt = cursor ? buildDeltaPrompt(parts) : buildEpisodeFrame(parts);
