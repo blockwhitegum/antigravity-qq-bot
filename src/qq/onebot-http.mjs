@@ -1,5 +1,6 @@
 import { auditOutboundText, mdToPlain, splitForQQ } from './text-utils.mjs';
 import { rateWindow } from './rate-window.mjs';
+import { containsSticker } from './sticker-command.mjs';
 
 export function parseChatKey(chatKey) {
   const m = /^(group|private):(\d+)$/.exec(String(chatKey ?? '').trim());
@@ -180,6 +181,7 @@ export class SafeOneBotHttpClient {
     replyToMsgId = null,
     atUserId = null,
     imagePath = null,
+    isSticker = false,
     nowMs = Date.now(),
   }) {
     const parsed = parseChatKey(chatKey);
@@ -193,6 +195,7 @@ export class SafeOneBotHttpClient {
     for (const item of rawList) {
       const plain = mdToPlain(String(item ?? ''));
       if (!plain) continue;
+      if (containsSticker(plain)) return { ok: false, error: 'Invalid sticker reference.' };
       const audit = auditOutboundText(plain, [...this.knownSecrets]);
       if (!audit.ok) {
         return { ok: false, error: audit.reason, blockedBySecurity: true };
@@ -262,7 +265,13 @@ export class SafeOneBotHttpClient {
       if (cleanBubbles.length > 0 && this.paceMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(600, this.paceMs)));
       }
-      const imgSegments = [{ type: 'image', data: { file: `file://${cleanImagePath}`, path: cleanImagePath } }];
+      const imgSegments = [];
+      if (isSticker && !cleanBubbles.length) {
+        if (String(replyToMsgId ?? '').trim()) imgSegments.push({ type: 'reply', data: { id: String(replyToMsgId).trim() } });
+        if (parsed.kind === 'group' && String(atUserId ?? '').trim()) imgSegments.push({ type: 'at', data: { qq: String(atUserId).trim() } });
+      }
+      imgSegments.push({ type: 'image', data: { file: 'file://' + cleanImagePath, path: cleanImagePath,
+        ...(isSticker ? { summary: '[动画表情]' } : {}) } });
       const imgPayload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: imgSegments }
         : { user_id: Number(parsed.id), message: imgSegments };
@@ -270,7 +279,7 @@ export class SafeOneBotHttpClient {
         const imgData = await this.call(action, imgPayload, { timeoutMs: 30_000 });
         this.sendTimestamps.push(Date.now());
         sentIds.push(imgData?.message_id != null ? String(imgData.message_id) : null);
-        sentTexts.push('[图片:桌面截图]');
+        sentTexts.push(isSticker ? '[表情包]' : '[图片:桌面截图]');
         sentImage = true;
       } catch (err) {
         return {
@@ -279,7 +288,7 @@ export class SafeOneBotHttpClient {
           sentIds,
           sentTexts,
           sentImage: false,
-          error: `Image send failed: ${err?.message ?? String(err)}`,
+          error: isSticker ? 'Sticker delivery unconfirmed. Check history before retrying.' : `Image send failed: ${err?.message ?? String(err)}`,
         };
       }
     }

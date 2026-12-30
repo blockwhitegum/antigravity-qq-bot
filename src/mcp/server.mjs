@@ -13,6 +13,7 @@ import { estimateTokens } from '../memory/tokenizer.mjs';
 import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { LeanMcpServer } from './jsonrpc-stdio.mjs';
+import { parseStickerSend } from '../qq/sticker-command.mjs';
 
 export function createQqHubMcpServer({
   config = null,
@@ -128,7 +129,7 @@ export function createQqHubMcpServer({
   // 1. Unified Send Tool (plain text, burst, reply, @mention, poke, CUA shot)
   server.registerTool({
     name: 'qq_send',
-    description: 'Send text, shot, or poke to QQ.',
+    description: 'Send text, sticker, shot or poke.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -145,8 +146,11 @@ export function createQqHubMcpServer({
     handler: async (args) => {
       const chatKey = String(args.chat_key ?? '').trim();
       if (!chatKey) return { ok: false, error: 'chat_key is required' };
-      const viaGw = await tryGatewayRpc('/api/mcp/send', args, { timeoutMs: args.image_shot ? 35_000 : 20_000 });
+      const sticker = parseStickerSend(args);
+      if (sticker?.error) return { ok: false, error: sticker.error };
+      const viaGw = await tryGatewayRpc('/api/mcp/send', args, { timeoutMs: args.image_shot || sticker ? 45_000 : 20_000 });
       if (viaGw.reached) return viaGw.data;
+      if (sticker || args.image_shot) return { ok: false, error: 'Gateway required for images.' };
 
       const client = await ensureOneBot();
       if (args.poke_user_id && !args.messages && !args.image_shot) {
@@ -181,7 +185,7 @@ export function createQqHubMcpServer({
   // 2. On-Demand Deeper Context Tool (history, members, forward, image, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Fetch history, members, detail, forward, image, audio, file, URL.',
+    description: 'Fetch chat context or media.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -273,6 +277,7 @@ export function createQqHubMcpServer({
                 mimeType: data.mimeType || 'image/jpeg',
                 bytes: data.bytes || 0,
                 fileName: data.fileName || '',
+                ...(data.stickerHint ? { stickerHint: data.stickerHint } : {}),
               }),
             },
             {
@@ -368,12 +373,12 @@ export function createQqHubMcpServer({
   // 4. Hermes + Mem0 + Graphiti Structured Memory & Affinity Mutation Tool
   server.registerTool({
     name: 'memory_mutate',
-    description: 'Mutate facts, blocks, cards, slang, affinity.',
+    description: 'Update memory or tag a sticker.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['upsert_fact', 'forget_fact', 'set_core_block', 'set_speaker_card', 'upsert_slang', 'update_affinity'] },
+        action: { type: 'string', enum: ['upsert_fact', 'forget_fact', 'set_core_block', 'set_speaker_card', 'upsert_slang', 'update_affinity', 'tag_sticker'] },
         entity_id: { type: 'string' },
         kind: { type: 'string', enum: ['fact', 'preference', 'event', 'relationship', 'impression', 'episode', 'slang'] },
         content: { type: 'string' },
@@ -400,6 +405,10 @@ export function createQqHubMcpServer({
       const action = String(args.action ?? '');
       if (!isChatAllowed(cfg, chatKey)) {
         return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
+      if (action === 'tag_sticker') {
+        const rpc = await tryGatewayRpc('/api/mcp/sticker', { chat_key: chatKey, term: args.term, meaning: args.meaning });
+        return rpc.data || { ok: false, error: 'Gateway required for stickers.' };
       }
       if (action === 'upsert_fact') {
         // Optional provenance in the existing content field keeps the tool

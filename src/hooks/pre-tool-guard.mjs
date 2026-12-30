@@ -319,7 +319,7 @@ export function evaluatePreToolUse(
       // preflight does not authorize any other scope.
       if (!allowsChatTool({
         source: effectiveChatKey, target: target || effectiveChatKey, tool: parsed.tool,
-        config, sharedGroups: allowedSharedGroups, consolidating: looksLikeConsolidator,
+        config, sharedGroups: allowedSharedGroups, consolidating: looksLikeConsolidator, args: actual,
       })) return { decision: 'deny', reason: 'QQ Bot chat access denied for this session.' };
       return { decision: 'allow' };
     }

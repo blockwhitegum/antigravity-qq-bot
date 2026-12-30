@@ -16,6 +16,9 @@ import {
 } from '../config.mjs';
 import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
+import { openCollectionDatabase } from '../memory/collection-db.mjs';
+import { markedSticker, StickerAlbum } from '../memory/sticker-album.mjs';
+import { parseStickerSend } from '../qq/sticker-command.mjs';
 import { sharedGroupsForChat } from '../memory/chat-context.mjs';
 import {
   buildConsolidationPrompt, runHeuristicConsolidation, selectConsolidationBatch, selectConsolidationFacts,
@@ -72,6 +75,13 @@ export class QqBotGateway {
     this.memory = memoryEngine || new CognitiveMemoryEngine(this.config._meta.dbPath, {
       budgets: this.config.memory.coreBudgets,
     });
+    const dataDir = this.config._meta.dataDir;
+    try {
+      this.collections = openCollectionDatabase(dataDir, { ephemeral: !dataDir || this.memory.dbPath === ':memory:' });
+      this.memory.stickers = new StickerAlbum(this.collections, { dataDir, config: () => this.config });
+    } catch {
+      this.logger('Local collection unavailable. Continuing without reactions.');
+    }
 
     const fwd = this.config.onebot?.forward ?? this.config.snowluma ?? {};
     const rev = this.config.onebot?.reverseWs ?? {};
@@ -218,8 +228,9 @@ export class QqBotGateway {
 
       if (!evt.isSelf && Array.isArray(evt.media)) {
         const firstImg = evt.media.find((m) => m?.type === 'image');
+        let imageReady = Promise.resolve();
         if (firstImg && evt.msgId) {
-          void this.onebotHttp.call('get_msg_image', {
+          imageReady = this.onebotHttp.call('get_msg_image', {
             msg_id: String(evt.msgId),
             index: 0,
             url: String(firstImg.url || ''),
@@ -230,6 +241,14 @@ export class QqBotGateway {
             chatType: evt.chatKey.startsWith('group:') ? 2 : 1,
             peerUid: evt.chatKey.replace(/^(group|private):/, ''),
           }, { timeoutMs: 8000 }).catch(() => {});
+        }
+        const stickers = evt.media.filter(markedSticker);
+        if (stickers.length && this.memory.stickers) {
+          void imageReady.then(async () => {
+            for (const item of stickers.slice(0, 10)) {
+              await this.memory.stickers.collect({ ...evt, seq: ingested.seq }, item);
+            }
+          }).catch(() => this.logger('Skipped a sticker while archiving.'));
         }
         const firstAudio = evt.media.find((m) => m?.type === 'audio');
         if (firstAudio && evt.msgId) {
@@ -591,18 +610,25 @@ export class QqBotGateway {
       }
     };
 
-    const res = await this.runtime.runChatTurn({
-      chatKey,
-      botSelfId: this.selfInfo.userId,
-      personaText,
-      recentMessages,
-      prioritySeqs: priority.map((m) => m.seq),
-      incomingSeqs: wakeCtx.reasons.includes('proactive_checkin') ? null : incoming.map((m) => m.seq),
-      triggerSummary,
-      computerUseAuthorized: cuaAuth.allowed,
-      onSubagentWait,
-      nowMs: wakeCtx.wakeMs,
-    });
+    const proactive = wakeCtx.reasons.includes('proactive_checkin');
+    this.memory.stickers?.begin(chatKey, proactive ? [] : incoming);
+    let res;
+    try {
+      res = await this.runtime.runChatTurn({
+        chatKey,
+        botSelfId: this.selfInfo.userId,
+        personaText,
+        recentMessages,
+        prioritySeqs: priority.map((m) => m.seq),
+        incomingSeqs: proactive ? null : incoming.map((m) => m.seq),
+        triggerSummary,
+        computerUseAuthorized: cuaAuth.allowed,
+        onSubagentWait,
+        nowMs: wakeCtx.wakeMs,
+      });
+    } finally {
+      this.memory.stickers?.end(chatKey);
+    }
     if (!res.ok || res.waitRes?.completed === false) {
       return this._reportTurnFailure(chatKey, res.error || res.waitRes?.state || 'RUNTIME_ERROR', res.traceId);
     }
@@ -621,6 +647,9 @@ export class QqBotGateway {
     const chatKey = String(args.chat_key ?? '').trim();
     if (!chatKey) return { ok: false, error: 'chat_key is required' };
 
+    const sticker = parseStickerSend(args);
+    if (sticker?.error) return { ok: false, error: sticker.error };
+    if (sticker && !this.memory.stickers) return { ok: false, error: 'No sticker album.' };
     if (args.poke_user_id && !args.messages && !args.image_shot) {
       return this.onebotHttp.sendPoke(chatKey, args.poke_user_id);
     }
@@ -634,13 +663,15 @@ export class QqBotGateway {
       imagePath = shotRes.path;
     }
 
-    const res = await this.onebotHttp.sendMessages({
+    const send = (file) => this.onebotHttp.sendMessages({
       chatKey,
-      messages: args.messages,
+      messages: sticker ? sticker.bubbles : args.messages,
       replyToMsgId: args.reply_to_msg_id,
       atUserId: args.at_user_id,
-      imagePath,
+      imagePath: file,
+      ...(sticker ? { isSticker: true } : {}),
     });
+    const res = sticker ? await this.memory.stickers.deliver(chatKey, sticker.id, send) : await send(imagePath);
 
     if (res.ok && Array.isArray(res.sentTexts)) {
       res.sentTexts.forEach((txt, idx) => {
@@ -682,6 +713,10 @@ export class QqBotGateway {
     const effectiveChatKey = msg?.chatKey || chatKey;
     const images = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'image') : [];
     const imgMeta = images[index] || images[0] || {};
+    const viewSticker = async () => {
+      if (effectiveChatKey !== chatKey || !markedSticker(images[index]) || !this.memory.stickers) return null;
+      return this.memory.stickers.view(msg, imgMeta).catch(() => null);
+    };
     try {
       const data = await this.onebotHttp.call(
         'get_msg_image',
@@ -698,6 +733,8 @@ export class QqBotGateway {
         },
         { timeoutMs: 12_000 }
       );
+      const sticker = await viewSticker();
+      if (sticker) return { ok: true, msgId, index, ...sticker };
       if (data && data.ok && data.base64) {
         return { ok: true, msgId, index, ...data };
       }
@@ -706,6 +743,8 @@ export class QqBotGateway {
       }
     } catch (err) {
       // Fall through to direct cached file / URL fallback if available
+      const sticker = await viewSticker();
+      if (sticker) return { ok: true, msgId, index, ...sticker };
       const fallbackPath = String(imgMeta.localPath || '').trim();
       if (fallbackPath && fs.existsSync(fallbackPath)) {
         try {
@@ -1729,6 +1768,7 @@ export class QqBotGateway {
     this.onebotWs.stop();
     await this.reverseWs.stop();
     await this.controlServer.stop();
+    this.collections?.close();
     this.memory.close();
   }
 }

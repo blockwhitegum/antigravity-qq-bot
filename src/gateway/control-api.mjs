@@ -13,6 +13,7 @@ import {
 import { resolveChatFrame, packChatTurn, sharedGroupsForChat } from '../memory/chat-context.mjs';
 import { parsePromptSections } from '../runtime/transcript-reader.mjs';
 import { renderManagementWebUi } from './webui.mjs';
+import { serveCollections } from './collections-api.mjs';
 
 function readBody(req, maxBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
@@ -150,6 +151,16 @@ export class ControlApiServer {
       }
 
       try {
+        if (url.pathname.startsWith('/api/collections/')) {
+          if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
+            return sendJson(res, 401, { ok: false, error: 'Local control header required.' });
+          }
+          try {
+            return await serveCollections({ memory: this.gateway.memory, req, res, url, sendJson, readBody });
+          } catch {
+            return sendJson(res, 400, { ok: false, error: '本机资料操作失败，请检查文件和可用空间' });
+          }
+        }
         if (req.method === 'GET' && url.pathname === '/') {
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
           res.end(renderManagementWebUi(this._defaultChatKey()));
@@ -388,7 +399,7 @@ export class ControlApiServer {
           });
           const { text, chars, tokensEst, autoRecalls } = packChatTurn(memory, config, info, {
             recentMessages: recent, triggerSummary: 'Dry-Run Simulator Preview', nowMs,
-            incomingSeqs: mockMsg.content ? [mockMsg.seq] : null,
+            incomingSeqs: mockMsg.content ? [mockMsg.seq] : null, preview: true,
           });
           const frame = { text, chars, tokensEst };
           return sendJson(res, 200, {
@@ -433,6 +444,12 @@ export class ControlApiServer {
           const targetCk = this._resolveEffectiveChatKey(body.chatKey, { nullWhenUnset: true });
           const out = await this.gateway.triggerConsolidation(targetCk, { force: true });
           return sendJson(res, 200, out);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/sticker') {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const out = this.gateway.memory.stickers?.learn(String(body.chat_key), body.term, body.meaning);
+          return sendJson(res, 200, out || { ok: false, error: 'Sticker album unavailable.' });
         }
 
         if (req.method === 'POST' && url.pathname === '/api/mcp/send') {

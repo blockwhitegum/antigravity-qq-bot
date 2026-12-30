@@ -54,7 +54,7 @@ function speakerCardsForChat(memory, chatKey, sharedGroups, ids) {
 // update to a previously seen card/fact is delivered even if its ID is stable.
 export function packChatTurn(memory, config, frame, {
   recentMessages = [], triggerSummary = '', nowMs = Date.now(), cursor = null, prioritySeqs = [],
-  incomingSeqs = null,
+  incomingSeqs = null, preview = false,
 }) {
   const { chatKey, sharedGroups } = frame;
   const dmTarget = chatKey.startsWith('private:') ? chatKey.slice(8) : '';
@@ -112,11 +112,15 @@ export function packChatTurn(memory, config, frame, {
   const autoRecalls = memory.autoRecallForWindow(chatKey, focus.human, { extraScopes: sharedGroups, nowMs })
     .filter((f) => changed('fact:' + f.id, [f.entity, f.content]));
 
+  let stickerHint = '';
+  if (incomingSeqs?.length) {
+    try { stickerHint = memory.stickers?.hint(chatKey, focus.human, { nowMs, preview }); } catch { /* Optional. */ }
+  }
   const parts = {
     toolPrefix: config.runtime?.mode === 'antigravity' ? 'mcp_qq-agent_qq-hub_' : '',
     ...frame, sharedGroupCores, sharedGroupFiles, speakerCards, affinities, slangMatches,
     autoRecalls, invalidated, nowMs,
-    triggerSummary: [triggerSummary, focus.hint, listeningCue(focus.human, config.runtime?.mode)].filter(Boolean).join('\n'),
+    triggerSummary: [triggerSummary, focus.hint, listeningCue(focus.human, config.runtime?.mode), stickerHint].filter(Boolean).join('\n'),
     windowBlock: window.text,
   };
   const prompt = cursor ? buildDeltaPrompt(parts) : buildEpisodeFrame(parts);
