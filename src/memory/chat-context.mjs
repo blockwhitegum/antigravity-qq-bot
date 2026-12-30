@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isChatAllowed, isUserDenied } from '../qq/onebot-http.mjs';
+import { listeningCue } from '../qq/music-listening.mjs';
 import { normalizeSpeakerId } from './engine.mjs';
 import { buildDeltaPrompt, buildEpisodeFrame, DELTA_WINDOW_CHARS, packMessageWindow } from './prompt-packer.mjs';
 import { focusConversation } from './conversation-flow.mjs';
@@ -114,7 +115,8 @@ export function packChatTurn(memory, config, frame, {
   const parts = {
     toolPrefix: config.runtime?.mode === 'antigravity' ? 'mcp_qq-agent_qq-hub_' : '',
     ...frame, sharedGroupCores, sharedGroupFiles, speakerCards, affinities, slangMatches,
-    autoRecalls, invalidated, triggerSummary: [triggerSummary, focus.hint].filter(Boolean).join('\n'), nowMs,
+    autoRecalls, invalidated, nowMs,
+    triggerSummary: [triggerSummary, focus.hint, listeningCue(focus.human, config.runtime?.mode)].filter(Boolean).join('\n'),
     windowBlock: window.text,
   };
   const prompt = cursor ? buildDeltaPrompt(parts) : buildEpisodeFrame(parts);

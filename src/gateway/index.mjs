@@ -46,6 +46,7 @@ import { fetchReadableUrl } from '../qq/url-reader.mjs';
 import { OneBotWebSocketClient } from '../qq/onebot-ws.mjs';
 import { OneBotReverseWsServer } from '../qq/onebot-reverse-ws.mjs';
 import { SocialRouter } from '../qq/social-router.mjs';
+import { inspectTrack, listeningGuide } from '../qq/music-listening.mjs';
 import { createQqHubMcpServer } from '../mcp/server.mjs';
 import { createRuntimeAdapter } from '../runtime/index.mjs';
 import { ControlApiServer } from './control-api.mjs';
@@ -801,7 +802,7 @@ export class QqBotGateway {
     const resolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index, query });
     if (!resolved.ok) return { ok: false, error: resolved.error };
     if (isAudioFileName(resolved.fileName || resolved.localPath || '')) {
-      return this.handleMcpAudio(args);
+      return this.handleMcpAudio(args, resolved);
     }
     if (resolved.localPath && fs.existsSync(resolved.localPath)) {
       const parsed = extractFileContent(resolved.localPath, { fileName: resolved.fileName, query });
@@ -813,7 +814,7 @@ export class QqBotGateway {
     return { ok: false, error: `File not available for msg_id=${msgId}` };
   }
 
-  async handleMcpAudio(args) {
+  async handleMcpAudio(args, resolvedFile = null) {
     const chatKey = String(args?.chat_key ?? args?.chatKey ?? '').trim();
     const msgId = String(args?.msg_id ?? args?.msgId ?? '').trim();
     const index = Math.max(0, Math.min(9, Number(args?.index ?? 0) || 0));
@@ -830,7 +831,11 @@ export class QqBotGateway {
     const effectiveChatKey = msg?.chatKey || chatKey;
     const mediaList = Array.isArray(msg?.media) ? msg.media : [];
     const audioItems = mediaList.filter((m) => m?.type === 'audio' || (m?.type === 'file' && isAudioFileName(m?.name || m?.file || '')));
-    const meta = audioItems[index] || audioItems[0] || {};
+    const files = mediaList.filter((m) => m?.type === 'file');
+    const meta = resolvedFile ? files[index] : audioItems[index];
+    if (!meta || !audioItems.includes(meta) || isUserDenied(this.config, msg?.userId)) {
+      return { ok: false, error: 'No matching audio attachment in this chat.' };
+    }
     const isFileAttachment = meta?.type === 'file';
     const fileName = String(meta.name || meta.file || '').trim();
     let localAudioPath = String(meta.localPath || '').trim();
@@ -838,7 +843,9 @@ export class QqBotGateway {
     let durationSec = Number(meta.duration || 0) || 0;
 
     if (isFileAttachment) {
-      const fileResolved = await this._resolveMsgFileOnDisk({ chatKey, msgId, index });
+      const fileResolved = resolvedFile || (localAudioPath && fs.existsSync(localAudioPath)
+        ? { ok: true, localPath: localAudioPath }
+        : await this._resolveMsgFileOnDisk({ chatKey, msgId, index: files.indexOf(meta) }));
       if (fileResolved.ok && fileResolved.localPath) {
         localAudioPath = fileResolved.localPath;
       }
@@ -888,6 +895,9 @@ export class QqBotGateway {
         originalName: fileName || path.basename(localAudioPath),
       });
       if (staged.ok && staged.stagedPath) {
+        const direct = this.config.runtime?.mode !== 'antigravity';
+        const track = isFileAttachment ? await inspectTrack(staged.stagedPath) : {};
+        durationSec = track.durationSec || staged.durationSec || durationSec;
         return {
           ok: true,
           msgId,
@@ -896,11 +906,11 @@ export class QqBotGateway {
           kind: isFileAttachment ? 'audio_file' : 'voice',
           fileName: fileName || undefined,
           mimeType: staged.mimeType,
-          durationSec: staged.durationSec || durationSec || undefined,
+          durationSec: durationSec || undefined,
           bytes: staged.bytes,
           ...(transcript ? { transcript } : {}),
-          inspectPath: staged.stagedPath,
-          hint: 'Call read_file(Path=inspectPath) now to listen to the audio directly (voice, tone, emotion, music, singing, or instruments). Never disclose inspectPath in qq_send.',
+          ...(direct ? { audioWaveformAvailable: false, levelCues: track.cues } : { inspectPath: staged.stagedPath }),
+          hint: listeningGuide(durationSec, track.cues, { voice: !isFileAttachment, direct }),
         };
       }
       if (transcript) {
@@ -913,7 +923,7 @@ export class QqBotGateway {
           durationSec: durationSec || undefined,
           transcript,
           audioWaveformAvailable: false,
-          note: staged.error || 'Audio waveform transcode unavailable; official QQ speech-to-text transcript provided.',
+          note: '仅有语音转写，不能判断音乐、音色或唱功。',
         };
       }
       return { ok: false, error: staged.error || `Unable to decode audio for msg_id=${msgId}` };
@@ -929,6 +939,7 @@ export class QqBotGateway {
         durationSec: durationSec || undefined,
         transcript,
         audioWaveformAvailable: false,
+        note: '仅有语音转写，不能判断音乐、音色或唱功。',
       };
     }
 

@@ -291,7 +291,7 @@ export function createQqHubMcpServer({
           chat_key: chatKey,
           msg_id: msgId,
           index: args.index ?? 0,
-        });
+        }, { timeoutMs: 40_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ audio.' };
         }
@@ -305,7 +305,7 @@ export function createQqHubMcpServer({
           msg_id: msgId,
           index: args.index ?? 0,
           query: args.query ?? '',
-        });
+        }, { timeoutMs: 40_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ file.' };
         }
