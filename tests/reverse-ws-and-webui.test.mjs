@@ -160,6 +160,9 @@ test('Management WebUI serves 6-tab Studio, Traces, Persona versioning, Live Con
     const html = await htmlRes.text();
     assert.match(html, /思考过程与上下文/);
     assert.match(html, /人格设定工作室/);
+    assert.match(html, /书库与表情/);
+    assert.match(html, /multiple hidden id="book-upload"/);
+    assert.match(html, /id="sticker-editor"/);
     assert.doesNotMatch(html, /Lagrange\.OneBot/);
     assert.doesNotMatch(html, /lagrangecore\.org/);
     const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);

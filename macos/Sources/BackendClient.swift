@@ -8,6 +8,7 @@ final class BackendClient: ObservableObject {
     let gatewayBase = "http://127.0.0.1:3190"
     let ntqqBase = "http://127.0.0.1:3191"
     private(set) var controlToken: String = ""
+    let collections = CollectionStore()
 
     @Published var selectedTab: WorkspaceTab = .qqLogin
     @Published var chatKey: String = "group:123456789"
@@ -228,6 +229,36 @@ final class BackendClient: ObservableObject {
             throw NSError(domain: "QQAgent", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func collectionRequest(_ endpoint: String, body: [String: Any]? = nil, file: URL? = nil) async throws -> Data {
+        let payload = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        guard var request = makeRequest(base: gatewayBase, path: "/api/collections/" + endpoint,
+                                        method: body == nil && file == nil ? "GET" : "POST",
+                                        body: payload, timeout: file == nil ? 60 : 180) else { throw URLError(.badURL) }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let result: (Data, URLResponse)
+        if let file {
+            let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard file.isFileURL, info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 64 * 1024 * 1024 else {
+                throw CollectionError("请选择非空文件，每本最多 64 MB")
+            }
+            let encoded = file.lastPathComponent.addingPercentEncoding(withAllowedCharacters:
+                CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
+            request.setValue(encoded, forHTTPHeaderField: "x-book-name")
+            request.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
+            request.setValue(String(size), forHTTPHeaderField: "content-length")
+            result = try await URLSession.shared.upload(for: request, fromFile: file)
+        } else {
+            result = try await URLSession.shared.data(for: request)
+        }
+        guard let response = result.1 as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if response.mimeType?.hasPrefix("image/") == true && response.statusCode == 200 { return result.0 }
+        let receipt = try JSONDecoder().decode(CollectionReceipt.self, from: result.0)
+        guard receipt.ok, response.statusCode == 200 else {
+            throw CollectionError(receipt.error ?? "操作失败，请刷新后重试")
+        }
+        return result.0
     }
 
     // MARK: - Live SSE Streams

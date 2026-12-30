@@ -259,6 +259,7 @@ struct MainShellView: View {
                         case .overview: OverviewWorkspaceView(client: client)
                         case .traces: TracesWorkspaceView(client: client)
                         case .memory: MemoryWorkspaceView(client: client)
+                        case .collections: CollectionsWorkspaceView(client: client, store: client.collections)
                         case .persona: PersonaWorkspaceView(client: client)
                         case .settings: SettingsWorkspaceView(client: client)
                         case .simulator: SimulatorWorkspaceView(client: client)

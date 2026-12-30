@@ -1,4 +1,5 @@
-// Full-featured 6-tab Antigravity QQ-Agent Management WebUI (zero build step, self-contained HTML/CSS/JS).
+// Self-contained management UI with no build step.
+import { collectionPanel, collectionStyles, installCollections } from './collections-ui.mjs';
 
 export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
   const safeDefault = String(defaultChatKey || '').replace(/[<>"'&]/g, '');
@@ -113,6 +114,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
     .trace-layout { grid-template-columns: 1fr; }
     #tab-persona .grid2 { grid-template-columns: 1fr !important; }
   }
+  ${collectionStyles}
 </style>
 </head>
 <body>
@@ -129,6 +131,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
     <button class="nav-btn" data-tab="qqlogin" onclick="switchTab('qqlogin')">🐧 QQ 账号与登录</button>
     <button class="nav-btn" data-tab="traces" onclick="switchTab('traces')">🧠 思考过程与上下文</button>
     <button class="nav-btn" data-tab="memory" onclick="switchTab('memory')">🗂️ 四层记忆管理</button>
+    <button class="nav-btn" data-tab="collections" onclick="switchTab('collections')">📚 书库与表情</button>
     <button class="nav-btn" data-tab="persona" onclick="switchTab('persona')">✨ 人格设定工作室</button>
     <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ QQ 与系统配置</button>
     <button class="nav-btn" data-tab="simulator" onclick="switchTab('simulator')">🧪 上下文沙盒调试</button>
@@ -511,7 +514,9 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
         </div>
       </section>
 
-      <!-- TAB 6: DRY-RUN CONTEXT SIMULATOR -->
+      ${collectionPanel}
+
+      <!-- DRY-RUN CONTEXT SIMULATOR -->
       <section class="tab" id="tab-simulator">
         <div class="card">
           <h3>上下文装配预览 &amp; 记忆沙盒（0 Token 预览真实发给模型的 Prompt）</h3>
@@ -563,9 +568,12 @@ function switchTab(name) {
   if (name === 'qqlogin') ntqqRefresh();
   if (name === 'traces') loadTraces();
   if (name === 'memory') loadMemoryTab();
+  if (name === 'collections') loadCollections();
   if (name === 'persona') loadPersonaTab();
   if (name === 'settings') loadSettingsTab();
 }
+
+const loadCollections = (${installCollections.toString()})(api, esc, token);
 
 const NTQQ_DIRECT = 'http://127.0.0.1:3191';
 let ntqqAllowGroups = [];
