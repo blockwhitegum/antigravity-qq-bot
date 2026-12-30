@@ -300,7 +300,7 @@ export function createQqHubMcpServer({
           chat_key: chatKey,
           msg_id: msgId,
           index: args.index ?? 0,
-        }, { timeoutMs: 40_000 });
+        }, { timeoutMs: 80_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ audio.' };
         }
@@ -314,7 +314,7 @@ export function createQqHubMcpServer({
           msg_id: msgId,
           index: args.index ?? 0,
           query: args.query ?? '',
-        }, { timeoutMs: 40_000 });
+        }, { timeoutMs: 80_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read QQ file.' };
         }
@@ -326,7 +326,7 @@ export function createQqHubMcpServer({
         const viaGw = await tryGatewayRpc('/api/mcp/url', {
           chat_key: chatKey,
           url: targetUrl,
-        });
+        }, { timeoutMs: 45_000 });
         if (!viaGw.reached) {
           return { ok: false, error: 'Gateway is not running; cannot read URL.' };
         }

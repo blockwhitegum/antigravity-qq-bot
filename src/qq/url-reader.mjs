@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { extractFileContent } from './file-parser.mjs';
+import { processAttachment } from './media-tasks.mjs';
 import { truncateText } from './text-utils.mjs';
 
 export function isPrivateIp(ip) {
@@ -159,8 +159,8 @@ export async function fetchReadableUrl(rawUrl, {
     if (ct.includes('application/pdf') || /\.pdf(?:$|\?)/i.test(finalUrl)) {
       const tmpPdf = path.join(os.tmpdir(), `qq-url-${crypto.randomBytes(6).toString('hex')}.pdf`);
       try {
-        fs.writeFileSync(tmpPdf, buf);
-        const extracted = extractFileContent(tmpPdf, { fileName: 'remote.pdf', maxChars });
+        await fs.promises.writeFile(tmpPdf, buf, { mode: 0o600, flag: 'wx' });
+        const extracted = await processAttachment('document', tmpPdf, { fileName: 'remote.pdf', maxChars });
         if (!extracted.ok) return { ok: false, url: finalUrl, error: extracted.error };
         return {
           ok: true,

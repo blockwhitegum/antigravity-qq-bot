@@ -24,7 +24,7 @@ export function listeningCue(human, runtimeMode) {
 export function listeningGuide(durationSec, cues, { voice = false, direct = false } = {}) {
   if (direct) return '此运行方式未向模型传音频。只能解释测量或转写，不要臆测声音、曲风、歌词或演奏。';
   const parts = ['先 read_file(Path=inspectPath) 听原音。不能只凭文件名或转写。勿外发路径。'];
-  if (voice) parts.push('一般语音按内容聊天。若是演唱或演奏，也要听实际声音。');
+  if (voice) parts.push('一般语音按内容聊天。遇到演唱或演奏，按自己的喜好说具体听感与氛围。听到节奏、音准或和声有冲突时可以直说，分清刻意的张力和失误。');
   else {
     if (durationSec > 300) {
       const end = Math.round(durationSec * 1000);

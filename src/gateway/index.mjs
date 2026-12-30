@@ -28,10 +28,9 @@ import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { isChatAllowed, isUserDenied, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import {
   buildCleanSubprocessEnv,
-  extractFileContent,
   isAudioFileName,
-  stageAudioForInspection,
 } from '../qq/file-parser.mjs';
+import { processAttachment } from '../qq/media-tasks.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -719,7 +718,8 @@ export class QqBotGateway {
     const images = Array.isArray(msg?.media) ? msg.media.filter((m) => m?.type === 'image') : [];
     const imgMeta = images[index] || images[0] || {};
     const viewSticker = async () => {
-      if (effectiveChatKey !== chatKey || !markedSticker(images[index]) || !this.memory.stickers) return null;
+      if (effectiveChatKey !== chatKey || !markedSticker(images[index]) || !this.memory.stickers ||
+          this.config.runtime?.mode !== 'antigravity') return null;
       return this.memory.stickers.view(msg, imgMeta).catch(() => null);
     };
     try {
@@ -849,7 +849,7 @@ export class QqBotGateway {
       return this.handleMcpAudio(args, resolved);
     }
     if (resolved.localPath && fs.existsSync(resolved.localPath)) {
-      const parsed = extractFileContent(resolved.localPath, { fileName: resolved.fileName, query });
+      const parsed = await processAttachment('document', resolved.localPath, { fileName: resolved.fileName, query });
       return sanitizeResult({ msgId, index, sourceChatKey: resolved.effectiveChatKey, ...parsed });
     }
     if (resolved.rawData) {
@@ -934,7 +934,7 @@ export class QqBotGateway {
 
     const stageDir = path.join(this.config._meta.dataDir, 'media', 'audio-inspect');
     if (localAudioPath && fs.existsSync(localAudioPath)) {
-      const staged = stageAudioForInspection(localAudioPath, {
+      const staged = await processAttachment('audio', localAudioPath, {
         stageDir,
         originalName: fileName || path.basename(localAudioPath),
       });
