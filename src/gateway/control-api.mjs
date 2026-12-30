@@ -446,6 +446,12 @@ export class ControlApiServer {
           return sendJson(res, 200, out);
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/mcp/book') {
+          const body = JSON.parse((await readBody(req, 8192)) || '{}');
+          const out = this.gateway.memory.books?.lookup(String(body.chat_key), body.query, body.limit);
+          return sendJson(res, 200, out || { ok: false, error: 'Book library unavailable.' });
+        }
+
         if (req.method === 'POST' && url.pathname === '/api/mcp/sticker') {
           const body = JSON.parse((await readBody(req)) || '{}');
           const out = this.gateway.memory.stickers?.learn(String(body.chat_key), body.term, body.meaning);

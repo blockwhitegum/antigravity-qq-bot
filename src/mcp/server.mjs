@@ -185,12 +185,12 @@ export function createQqHubMcpServer({
   // 2. On-Demand Deeper Context Tool (history, members, forward, image, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Fetch chat context or media.',
+    description: 'Chat context, media or book search.',
     inputSchema: {
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'audio', 'file', 'url'] },
+        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'audio', 'file', 'url', 'book'] },
         limit: { type: 'integer' },
         before_seq: { type: 'integer' },
         msg_id: { type: 'string' },
@@ -208,6 +208,10 @@ export function createQqHubMcpServer({
       const action = String(args.action ?? '');
       if (!isChatAllowed(cfg, chatKey)) {
         return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
+      if (action === 'book') {
+        const rpc = await tryGatewayRpc('/api/mcp/book', { chat_key: chatKey, query: args.query, limit: args.limit });
+        return rpc.data || { ok: false, error: 'Gateway required for books.' };
       }
       if (action === 'history') {
         const rows = memory.getRecentMessages(chatKey, {

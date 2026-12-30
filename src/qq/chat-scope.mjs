@@ -13,6 +13,7 @@ export function allowsChatTool({
   if (!sameChatTools.has(tool) || !parseChatKey(source) || !parseChatKey(target)) return false;
   if (config && (!isChatAllowed(config, source) || !isChatAllowed(config, target))) return false;
   if ((tool === 'qq_send' && containsSticker(args?.messages)) ||
+      (tool === 'qq_context' && String(args?.action) === 'book') ||
       (tool === 'memory_mutate' && String(args?.action) === 'tag_sticker')) {
     return !consolidating && source === target;
   }

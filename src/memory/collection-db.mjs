@@ -23,7 +23,7 @@ export function openCollectionDatabase(dataDir, { ephemeral = false } = {}) {
   }
   const db = new DatabaseSync(filename);
   if (!ephemeral) fs.chmodSync(filename, 0o600);
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1000; PRAGMA synchronous=NORMAL;');
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=120; PRAGMA synchronous=NORMAL;');
   return db;
 }
 

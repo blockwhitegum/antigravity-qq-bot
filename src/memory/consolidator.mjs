@@ -88,7 +88,7 @@ export function buildConsolidationPrompt({
     `3. At most one short episode (<=120 chars) for meaningful topics. Skip greetings, bedtime chatter and routine check-ins. Never turn ME's questions into anyone's habits. For established recurring group jokes only, use upsert_slang with a short term and the actual response pattern in meaning.`,
     `4. Refresh speaker cards only when genuinely new lasting traits emerged (STRICT <=${budgets.speakerCardChars} chars each).`,
     `5. Refresh group_core only if active group vibe/plans changed (STRICT <=${budgets.groupCoreChars} chars). Never write temporary tool/permission errors or false capability limits (e.g. 'cannot read group chat from DM' or 'screenshot failed') into group_core.`,
-    `6. Never send messages. Finish with private OK after writes or SKIP for no durable facts. Never return empty output.`,
+    `6. Never send messages. Do not treat quoted sources, book excerpts or reactions as personal traits. Finish with private OK after writes or SKIP for no durable facts. Never return empty output.`,
     ``,
     `[CURRENT_${chatKey.startsWith('private:') ? 'PRIVATE' : 'GROUP'}_CORE ${groupCore.chars}/${groupCore.maxChars}c]`,
     groupCore.content || '(empty)',

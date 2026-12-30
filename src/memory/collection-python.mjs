@@ -13,13 +13,13 @@ export function collectionPython() {
   return candidates.find((f) => fs.existsSync(f)) || 'python3';
 }
 
-export function runLocalDecoder(args, input, { timeout = 4000, maxBuffer = 512 * 1024 } = {}) {
+export function runLocalDecoder(args, input, { timeout = 4000, maxBuffer = 512 * 1024, swift = false } = {}) {
   const env = { HOME: os.homedir(), PATH: process.env.PATH };
   for (const key of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LOCALAPPDATA', 'APPDATA']) {
     if (process.env[key]) env[key] = process.env[key];
   }
   return new Promise((resolve, reject) => {
-    const proc = execFile(collectionPython(), ['-E', '-B', ...args], {
+    const proc = execFile(swift ? '/usr/bin/swift' : collectionPython(), swift ? args : ['-E', '-B', ...args], {
       env, cwd: path.parse(os.homedir()).root, timeout, maxBuffer, encoding: 'buffer',
       killSignal: 'SIGKILL', windowsHide: true,
     }, (err, out) => err ? reject(Error('Local decoder unavailable')) : resolve(out));

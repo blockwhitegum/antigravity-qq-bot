@@ -17,6 +17,7 @@ import {
 import { derivePersonaSocialProfile } from '../qq/persona-profile.mjs';
 import { CognitiveMemoryEngine } from '../memory/engine.mjs';
 import { openCollectionDatabase } from '../memory/collection-db.mjs';
+import { BookLibrary } from '../memory/book-library.mjs';
 import { markedSticker, StickerAlbum } from '../memory/sticker-album.mjs';
 import { parseStickerSend } from '../qq/sticker-command.mjs';
 import { sharedGroupsForChat } from '../memory/chat-context.mjs';
@@ -81,6 +82,10 @@ export class QqBotGateway {
       this.memory.stickers = new StickerAlbum(this.collections, { dataDir, config: () => this.config });
     } catch {
       this.logger('Local collection unavailable. Continuing without reactions.');
+    }
+    if (this.collections) {
+      try { this.memory.books = new BookLibrary(this.collections, { config: () => this.config }); }
+      catch { this.logger('Book library unavailable. Continuing without book search.'); }
     }
 
     const fwd = this.config.onebot?.forward ?? this.config.snowluma ?? {};
@@ -1768,6 +1773,7 @@ export class QqBotGateway {
     this.onebotWs.stop();
     await this.reverseWs.stop();
     await this.controlServer.stop();
+    await this.memory.books?.busy;
     this.collections?.close();
     this.memory.close();
   }

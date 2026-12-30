@@ -23,13 +23,16 @@ export function resolveChatFrame(memory, config, { chatKey, personaText = '', bo
     .filter((id) => id && isChatAllowed(config, 'private:' + id)).sort();
   const groupCore = memory.getCoreBlock(chatKey, 'group_core').content;
   const workingNotes = memory.getCoreBlock(chatKey, 'working_notes').content;
+  let bookRevision = 0;
+  try { bookRevision = memory.books?.revision(chatKey) || 0; } catch { /* Optional. */ }
   const coreHash = digest([
     'chat-flow-v1', chatKey, botSelfId, personaText, groupCore, workingNotes, [...sharedGroups].sort(), allowedDmUsers,
     config.deny?.users,
     config.ownerQQ, config.runtime?.ownerReadOtherDms, config.runtime?.mode, config.runtime?.model,
     config.runtime?.directLlm?.model, config.runtime?.allowComputerUse, config.runtime?.computerUseAllowOwnerGroupAt,
+    ...(bookRevision ? ['books', bookRevision] : []),
   ]);
-  return { chatKey, botSelfId, personaText, groupCore, workingNotes, sharedGroups, allowedDmUsers, coreHash };
+  return { chatKey, botSelfId, personaText, groupCore, workingNotes, sharedGroups, allowedDmUsers, coreHash, bookRevision };
 }
 
 function speakerCardsForChat(memory, chatKey, sharedGroups, ids) {
@@ -113,13 +116,17 @@ export function packChatTurn(memory, config, frame, {
     .filter((f) => changed('fact:' + f.id, [f.entity, f.content]));
 
   let stickerHint = '';
+  let bookExcerpts = '';
   if (incomingSeqs?.length) {
     try { stickerHint = memory.stickers?.hint(chatKey, focus.human, { nowMs, preview }); } catch { /* Optional. */ }
+    if (frame.bookRevision) {
+      try { bookExcerpts = memory.books.recall(chatKey, focus.human, changed); } catch { /* Optional. */ }
+    }
   }
   const parts = {
     toolPrefix: config.runtime?.mode === 'antigravity' ? 'mcp_qq-agent_qq-hub_' : '',
     ...frame, sharedGroupCores, sharedGroupFiles, speakerCards, affinities, slangMatches,
-    autoRecalls, invalidated, nowMs,
+    autoRecalls, invalidated, nowMs, bookExcerpts,
     triggerSummary: [triggerSummary, focus.hint, listeningCue(focus.human, config.runtime?.mode), stickerHint].filter(Boolean).join('\n'),
     windowBlock: window.text,
   };
