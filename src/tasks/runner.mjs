@@ -56,6 +56,7 @@ export class TaskRunner {
   }
 
   plan(chatKey, incoming, reasons) {
+    for (const [key, p] of this.previous) if (p.expiresAtMs <= Date.now()) this.previous.delete(key);
     const previous = this.previous.get(chatKey);
     return planTask(this.gateway.config, { chatKey, incoming, reasons, previous });
   }
@@ -198,7 +199,8 @@ export class TaskRunner {
       }
       if (!reason && ['stats', 'search', 'analysis'].includes(p.kind)) {
         this.previous.set(p.chatKey, {
-          chatKey: p.chatKey, userId: p.userId, kind: p.kind, query: p.query.slice(0, 440),
+          chatKey: p.chatKey, userId: p.userId, kind: p.kind, query: (p.previous?.query || p.query).slice(0, 440),
+          answer: p.kind === 'stats' ? '' : answer.slice(0, 520),
           expiresAtMs: Date.now() + ttl,
         });
       }

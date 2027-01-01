@@ -17,7 +17,7 @@ const DEVICE = /^(?:查一下|查查|检查|搜一下|搜索|打开|启动|激�
 const COMPUTER = /(?:电脑上|桌面上|computer[ -]?use|用电脑|打开应用|操作应用|操作电脑)/i;
 const RISK = /(?:代发|转告|给.{0,24}发(?:一条|个)?(?:消息|私信|短信|邮件)|转发给|转给|私信给|发(?:送)?给(?!我)|发(?:送)?到|发邮件|发朋友圈|发条消息|群发|发私信|通知一下|提交订单|支付|付款|扫码付|付钱|转账|下单|购买|买下|删了|删掉|删除|移到废纸篓|移入废纸篓|(?:音量|亮度|系统|壁纸|网络设置).{0,8}(?:调(?:到|成|高|低)|改为|换成|设成|设为)|清空|抹掉|覆盖|改写原|修改(?:原|文件|文档|表格|系统|设置)|改(?:掉|一下)?(?:系统|设置|原件)|重命名|卸载|系统设置|系统偏好|设置为默认|开关机|关机|重启电脑|格式化|安装软件|\b(?:send|delete|overwrite|pay|purchase|transfer|reboot|shutdown)\b)/i;
 const EXPLAIN = /^(?:怎么|如何|为什么|讲讲|介绍|解释|教我|如果|假如|什么是|讨论|为什么会|你觉得|我想知道怎么|能不能告诉我怎么)/;
-const FOLLOWUP = /^(?:那|再|继续|接着|换成|改成|刚才|刚刚|还有|补充|只看|也|详细|具体|展开|来源呢|出处呢|对比一下|昨天呢|今天呢|上周呢)/;
+const FOLLOWUP = /^(?:那(?:今天|昨天|前天|上周|本周|上个月|明天|第[一二三四五六七八九十\d]|如果|换成)|(?:再|继续|接着|补充|也)?(?:详细|具体|展开|解释|核对|验证|查证|说说第|讲讲第|补充来源|只看)|换成|改成|只看|来源呢|出处呢|对比一下|(?:昨天|今天|上周|本周|前天)呢|继续[。！!？?]*$)/;
 const MODEL = (family, tier) => 'gemini-4-' + family + '-' + tier;
 
 function stripRequest(text) {
@@ -43,7 +43,7 @@ function classify(msg, input, prior) {
     ((COMPUTER.test(request) || personal && /(?:邮箱|邮件|收件箱|桌面|电脑|应用|软件)/.test(text)) && DEVICE.test(text)));
   const web = SEARCH.test(text) || (FRESH.test(request) &&
     (/[吗呢么何？?]|多少|什么|怎么样|预计|查|预报|最新|如何/.test(request) || /(?:天气|汇率|价格|新闻|票价|行情)$/.test(request))) || /^(?:请)?(?:联网|上网)/.test(text);
-  const file = !/^(?:做|写|生成|撰写|制作|出)(?:一份|一篇|个|份)?/.test(text) && /(?:文件|这(?:些|份)资料|资料库|指定资料|附件|表格|这份|报告|这篇|这本书|书中|书里|文档|[.](?:pdf|docx?|xlsx?|txt|md|csv)\b|《[^》]+》)/i.test(text);
+  const file = !(web && /(?:官方|公开|网上|联网|最新|互联网)/.test(text) && !/附件|这份|上传/.test(text)) && !/^(?:做|写|生成|撰写|制作|出)(?:一份|一篇|个|份)?/.test(text) && /(?:文件|这(?:些|份)资料|资料库|指定资料|附件|表格|这份|报告|这篇|这本书|书中|书里|文档|[.](?:pdf|docx?|xlsx?|txt|md|csv)\b|《[^》]+》)/i.test(text);
   const analyze = ANALYSIS.test(text);
   const summary = SUMMARY.test(text);
   const stats = STATS.test(text) && !/(?:Excel|表格|PDF|文件|附件)/i.test(text);
@@ -110,6 +110,11 @@ export function planTask(config, { chatKey, incoming = [], reasons = [], previou
       if (!name || !input.toLowerCase().startsWith(name.toLowerCase())) continue;
       input = input.slice(name.length).replace(/^[\s,，:：]+/, '');
     }
+    if (m.media?.length) {
+      // Filenames, remote image summaries and voice transcriptions cannot
+      // authorize desktop operations, forwarding or searches.
+      input = input.replace(/\[(?:文件|图片|语音|转发消息|视频)[^\]]*\]/g, ' ').trim();
+    }
     if (!input) continue;
     const userId = String(m.userId || '');
     const prior = previous?.userId === userId && previous.chatKey === chatKey &&
@@ -120,10 +125,11 @@ export function planTask(config, { chatKey, incoming = [], reasons = [], previou
     const stop = reason => ({ ...source, kind: 'clarify', reason });
     if (!canRequestTask(config, chatKey, userId)) return COMMAND.test(input) ? stop('scope') : null;
     if (input.length > 4000) return stop('length');
+    if (m.media?.length && ['approval', 'desktop'].includes(selected.kind)) return stop('action');
     if (selected.web && config.runtime.allowWebSearch !== true) return stop('web');
     if (selected.kind === 'search' && !isPublicQuery(selected.request)) return stop('privacy');
     if (selected.app && config.runtime.allowComputerUse !== true) return stop('desktop');
-    if (selected.app && /(?:搜索|搜|检索|打开\s*https?:)/.test(selected.query)) {
+    if (selected.app && /(?:搜索|搜|检索|查找|https?:)/i.test(selected.query)) {
       if (config.runtime.allowWebSearch !== true || config.runtime.allowBrowser === false) return stop('web');
       selected.web = true;
     }

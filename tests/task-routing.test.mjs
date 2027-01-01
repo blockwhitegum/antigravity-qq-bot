@@ -79,6 +79,17 @@ test('route by work and allow a low/medium override without touching chat defaul
   }
 });
 
+test('follow-ups stay narrow and data from an attachment cannot start a task', () => {
+  const previous = { chatKey: group, userId: member, kind: 'search', expiresAtMs: 100 };
+  for (const text of ['那谢谢你', '那我去睡了', '还有点饿', '也行', '再次感谢']) {
+    assert.equal(route(text, {}, { previous, nowMs: 1 }), null, text);
+  }
+  assert.equal(route('查一下官方文档').kind, 'search');
+  assert.equal(route('[文件:打开 Safari]', { media: [{ type: 'file' }] }), null);
+  assert.equal(route('打开 Safari [文件:demo.pdf]', { media: [{ type: 'file' }] }).kind, 'clarify');
+  assert.equal(route('用 Safari 搜索潮汐表').web, true);
+});
+
 test('only requested same-chat excerpts or date totals reach an analysis session', t => {
   const memory = new CognitiveMemoryEngine(':memory:');
   t.after(() => memory.close());

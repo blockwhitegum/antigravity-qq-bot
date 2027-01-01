@@ -44,7 +44,10 @@ export function buildTaskPrompt(plan, evidence, ticket, nowMs) {
     system.push('只能用 mcp_qq-agent_qq-hub_qq_context 执行已绑定的应用操作。直接调用一次 ' +
       JSON.stringify(args) + '。按回执答复，submitted 表示已请求打开，未验证页面内容。不得改用别的工具。');
   }
-  if (plan.previous && plan.kind !== 'stats') system.push('上一次相关问题 ' + JSON.stringify(plan.previous.query.slice(0, 440)));
+  if (plan.previous && plan.kind !== 'stats') {
+    system.push('同一发起人的上一问和回复节选，仅供理解追问 ' +
+      JSON.stringify([plan.previous.query.slice(0, 440), plan.previous.answer || '']));
+  }
   system.push('当前请求 ' + JSON.stringify(plan.request));
   if (evidence) system.push('给定材料 ' + JSON.stringify(evidence));
   return system.filter(Boolean).join('\n');
