@@ -508,7 +508,7 @@ struct TaskRoute: Codable {
     var app: String?
 
     var label: String {
-        let title = ["chat": "普通聊天", "analysis": "分析", "document": "指定资料",
+        let title = ["chat": "普通聊天", "summary": "聊天摘要", "numbers": "数字统计", "analysis": "分析", "document": "指定资料",
                      "url": "阅读链接", "search": "联网检索", "stats": "消息统计",
                      "approval": "主人确认", "clarify": "需要补充或权限不足", "desktop": "指定应用"]
         return [title[kind] ?? kind, app ?? "", model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")

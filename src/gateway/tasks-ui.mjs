@@ -29,7 +29,7 @@ export const taskPanel = `
 
 export function installTaskCenter(api, toast, refresh) {
   const el = id => document.getElementById(id);
-  const kind = { chat: '普通聊天', search: '联网检索', url: '网页阅读', analysis: '分析', desktop: '指定应用',
+  const kind = { chat: '普通聊天', summary: '聊天摘要', numbers: '数字统计', search: '联网检索', url: '网页阅读', analysis: '分析', desktop: '指定应用',
     stats: '消息统计', document: '指定资料', approval: '交给主人确认', clarify: '需要补充或权限不足' };
   const desc = p => [kind[p?.kind] || p?.kind, p?.app, p?.model].filter(Boolean).join(' · ');
   let version = 0;

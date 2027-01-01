@@ -7,7 +7,9 @@ import { stillAuthorized } from './policy.mjs';
 // Only a directly addressed plain-text instruction can offer a Send
 // button. No display-name lookup, LLM rewrite, copied quote or CQ segment.
 export function exactDraft(config, request, source, secrets = []) {
-  const m = /^(?:(?:请|麻烦|帮我|帮忙|你|替我|一下)\s*)*(?:转发给|发给|发送给|发到|发送到|转告)\s*(QQ好友|好友|私聊|QQ|QQ群|群聊|群|@u)\s*([1-9]\d{4,14})\s*[:：]\s*([^\n\r]+)$/i.exec(request);
+  const input = request.replace(/^(?:(?:请|麻烦|帮我|帮忙|你|替我|一下)\s*)*/, '');
+  const m = /^(?:转发给|发给|发送给|发到|发送到|转告给?)\s*(QQ好友|好友|私聊|QQ|QQ群|群聊|群|@u)\s*([1-9]\d{4,14})\s*[:：]\s*([^\n\r]+)$/i.exec(input)
+    || /^给\s*(QQ好友|好友|私聊|QQ|QQ群|群聊|群|@u)\s*([1-9]\d{4,14})\s*发(?:一条|个)?(?:消息|私信)\s*[:：]\s*([^\n\r]+)$/i.exec(input);
   if (!m) return null;
   const target = (/群/.test(m[1]) ? 'group:' : 'private:') + m[2];
   const text = m[3].trim();

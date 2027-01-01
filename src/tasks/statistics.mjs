@@ -59,6 +59,17 @@ export function chatStatistics(db, config, {
     'GROUP BY is_self,user_id ORDER BY n DESC, latest';
   const rows = db.prepare(sql).all(chatKey, beforeSeq, window.start, window.end,
     ...(keyword ? [keyword] : []), JSON.stringify(denied));
+  let days;
+  if (/(?:每天|每日|按天|趋势|走势|变化)/.test(query)) {
+    if (window.end - window.start > 32 * 86_400_000) return null;
+    const counts = db.prepare(`SELECT date(ts_ms/1000,'unixepoch','localtime') AS d,
+      count(*) AS n, count(DISTINCT user_id) AS people FROM messages
+      WHERE chat_key=? AND seq<? AND ts_ms>=? AND ts_ms<? AND is_self=0
+      AND (?='' OR instr(lower(content),lower(?))>0)
+      AND user_id NOT IN (SELECT value FROM json_each(?)) GROUP BY d ORDER BY d`)
+      .all(chatKey, beforeSeq, window.start, window.end, keyword, keyword, JSON.stringify(denied));
+    days = Array.from(counts, r => ({ day: r.d, messages: r.n, speakers: r.people }));
+  }
   const speakers = rows.filter(r => !r.is_self);
   const lookup = db.prepare('SELECT sender_name FROM messages WHERE chat_key=? AND seq=?');
   const nameOf = row => displayName(lookup.get(chatKey, row.latest)?.sender_name);
@@ -68,7 +79,7 @@ export function chatStatistics(db, config, {
   const row = wanted && speakers.find(r => r.user_id === wanted);
   const limit = Math.max(1, Math.min(10, Number(/(?:前|top\s*)(\d+)/i.exec(query)?.[1]) || 5));
   return {
-    scope: '本机归档，不含本次提问', period: window.label, keyword,
+    scope: '本机归档，不含本次提问', period: window.label, keyword, ...(days ? { daysWithHumanMessages: days } : {}),
     firstMatchDay: rows.length ? day(new Date(rows.reduce((a, r) => Math.min(a, r.first_ms), nowMs))) : '',
     humanMessages: count(speakers), participants: speakers.length,
     botMessages: count(rows.filter(r => r.is_self)),
@@ -86,5 +97,32 @@ export function formatStatistics(stats, query) {
   if (ranking.length && /谁|最多|排行|排名|前几|前\d|榜|最活跃|top/i.test(query)) {
     lines.push('按条数排，' + ranking.map(r => r.name + ' ' + r.count).join('、') + '。');
   }
+  if (stats.daysWithHumanMessages?.length) {
+    lines.push('真人消息按日计，' + stats.daysWithHumanMessages.map(d => d.day.slice(5) + ' ' + d.messages + '条').join('、') + '。');
+  }
   return lines.join('');
+}
+
+export function summarizeWindow(db, config, { chatKey, seq, query }, nowMs) {
+  const range = statsWindow(query, nowMs);
+  if (!range || !isChatAllowed(config, chatKey)) return null;
+  const rows = db.prepare(
+    'SELECT user_id,content,ts_ms FROM messages WHERE chat_key=? AND seq<? AND ts_ms>=? AND ts_ms<? ' +
+    'AND is_self=0 AND user_id NOT IN (SELECT value FROM json_each(?)) ORDER BY seq DESC LIMIT 61'
+  ).all(chatKey, seq, range.start, range.end, JSON.stringify(config.deny?.users || []));
+  const speakers = new Map();
+  const lines = [];
+  let chars = 0;
+  let skipped = false;
+  for (const row of rows) {
+    if (lines.length >= 60 || chars >= 5200) break;
+    if (!auditOutboundText(row.content).ok) { skipped = true; continue; }
+    if (!speakers.has(row.user_id)) speakers.set(row.user_id, '成员' + (speakers.size + 1));
+    const text = row.content.replace(/@u\d+/g, '@群友').replace(/\d{6,}/g, '…').slice(0, 220);
+    if (text.length < row.content.length) skipped = true;
+    lines.push([speakers.get(row.user_id), text]);
+    chars += text.length;
+  }
+  if (!lines.length) return null;
+  return { period: range.label, partial: skipped || rows.length !== lines.length, latest: lines.reverse() };
 }

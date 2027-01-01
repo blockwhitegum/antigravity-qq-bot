@@ -26,11 +26,11 @@ export function canRequestTask(config, chatKey, userId) {
 export function stillAuthorized(config, plan) {
   return canRequestTask(config, plan.chatKey, plan.userId) &&
     (!plan.web || config.runtime.allowWebSearch === true) &&
-    (!plan.app || config.runtime.allowComputerUse === true);
+    (!plan.app || (config.runtime.allowComputerUse === true && (!plan.web || config.runtime.allowBrowser !== false)));
 }
 
 export function isPublicQuery(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 512 &&
     auditOutboundText(value).ok &&
-    !/(?:@u\d+|(?:group|private):\d+|@ME\b|QQ_TASK|\[PROTOCOL\]|https?:\/\/\S+[@?]|(?:聊天记录|私聊内容|验证码|个人资料|账号密码))/i.test(value);
+    !/(?:@u\d+|(?:group|private):\d+|@ME\b|QQ_TASK|(?:^|\D)\d{7,}(?:\D|$)|我(?:上次|之前|刚才).{0,8}(?:说|聊|发)|谁(?:发过|说过|提过)|\[PROTOCOL\]|https?:\/\/\S+[@?]|(?:聊天记录|私聊内容|验证码|个人资料|账号密码))/i.test(value);
 }

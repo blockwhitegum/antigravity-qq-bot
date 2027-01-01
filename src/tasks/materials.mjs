@@ -1,6 +1,7 @@
 import { isUserDenied } from '../qq/onebot-http.mjs';
 import { isAudioFileName } from '../qq/file-parser.mjs';
-import { chatStatistics, formatStatistics } from './statistics.mjs';
+import { formatNumberStats } from './numbers.mjs';
+import { chatStatistics, formatStatistics, summarizeWindow } from './statistics.mjs';
 
 const missing = { answer: '我没定位到那份资料。引用一下原文件，或者给我准确的文件名或书名吧。' };
 
@@ -34,8 +35,18 @@ function asDocument(result, source) {
 // access to a web tool, and a web query never receives the chat archive.
 export async function prepareTask(gateway, p, nowMs) {
   const { config, memory } = gateway;
+  if (p.kind === 'numbers') {
+    const answer = formatNumberStats(p.numeric);
+    return p.model ? { evidence: p.numeric, fallback: answer } : { answer };
+  }
+  if (p.kind === 'summary') {
+    const evidence = summarizeWindow(memory.db, config, p, nowMs);
+    return evidence ? { evidence } : { answer: '这个时间段我没找到合适的聊天记录。可以把范围说得再具体一点吗？' };
+  }
   if (p.kind === 'stats') {
-    const query = p.previous ? p.query + ' ' + p.previous.query : p.query;
+    const timeframe = /今[天日]|昨[天日]|前天|(?:上|本|这)个?(?:月|周|星期)|(?:近|过去|最近|这)\s*[一二两三四五六七八九十\d]+\s*个?(?:小时|天|日|周|星期)/g;
+    const previous = p.previous?.query || '';
+    const query = p.query + ' ' + (timeframe.test(p.query) ? previous.replace(timeframe, '') : previous);
     const stats = chatStatistics(memory.db, config, { ...p, query, nowMs, beforeSeq: p.seq });
     if (!p.model || !stats) return { answer: formatStatistics(stats, query) };
     return { evidence: stats, fallback: formatStatistics(stats, query) };

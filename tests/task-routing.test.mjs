@@ -4,7 +4,8 @@ import { DEFAULT_CONFIG, deepMerge } from '../src/config.mjs';
 import { CognitiveMemoryEngine } from '../src/memory/engine.mjs';
 import { planTask } from '../src/tasks/routing.mjs';
 import { canRequestTask, stillAuthorized, taskAccess } from '../src/tasks/policy.mjs';
-import { chatStatistics, statsWindow, formatStatistics } from '../src/tasks/statistics.mjs';
+import { numberStats } from '../src/tasks/numbers.mjs';
+import { chatStatistics, summarizeWindow, statsWindow, formatStatistics } from '../src/tasks/statistics.mjs';
 
 const owner = '100000001';
 const friend = '100000002';
@@ -78,6 +79,32 @@ test('route by work and allow a low/medium override without touching chat defaul
   }
 });
 
+test('only requested same-chat excerpts or date totals reach an analysis session', t => {
+  const memory = new CognitiveMemoryEngine(':memory:');
+  t.after(() => memory.close());
+  const nowMs = +new Date(2026, 2, 9, 16);
+  const store = (userId, content, chatKey = group) => memory.ingestMessage({
+    userId, chatKey, content, isSelf: userId === 'self', tsMs: nowMs - 500,
+  }).seq;
+  store(member, '准备春游');
+  store(friend, '好的 ' + owner);
+  store(friend, '不相关的私聊', dm);
+  store(owner, '不可见');
+  store('self', '机器人回复');
+  store(member, 'password=synthetic');
+  const seq = store(member, '本次请求');
+  const cfg = deepMerge(config, { deny: { users: [owner] } });
+  const summary = summarizeWindow(memory.db, cfg, { chatKey: group, seq, query: '今天' }, nowMs);
+  assert.equal(summary.partial, true);
+  assert.equal(summary.latest.length, 2);
+  assert.match(JSON.stringify(summary), /春游/);
+  assert.doesNotMatch(JSON.stringify(summary), /私聊|不可见|机器人回复|本次请求|synthetic|\d{8,}/);
+  const counts = chatStatistics(memory.db, cfg, {
+    chatKey: group, userId: member, query: '本周发言趋势', beforeSeq: seq, nowMs,
+  });
+  assert.deepEqual(counts.daysWithHumanMessages, [{ day: '2026-03-09', messages: 3, speakers: 2 }]);
+});
+
 test('no speaker or chat can inherit another user’s task, app or private material', () => {
   const previous = { chatKey: group, userId: member, kind: 'search', expiresAtMs: 100 };
   const ctx = { previous, nowMs: 99 };
@@ -134,4 +161,36 @@ test('chat counts include no other rooms, denied users, questions or future mess
   assert.equal(stats('昨天提到雪山的有几条'), null);
   assert.match(formatStatistics(prior, '排行'), /乐手 2/);
   assert.doesNotMatch(JSON.stringify(prior), /\d{8,}/);
+});
+
+test('natural Chinese phrasing preserves private references, media and legacy owner requests', () => {
+  for (const text of ['能帮我用电脑查看桌面截图', '帮我打开刚收到的QQ文件', '查查我之前发给你的东西',
+    '分析一下这个', '今天的天气真好', '查下谁说过这句话']) {
+    assert.equal(route(text, { userId: owner }), null, text);
+  }
+  for (const text of ['昨天谁最活跃', '谁今天说话最多', '统计最近三天提到“茶”的次数', '今天发言有多少人']) {
+    assert.equal(route(text)?.kind, 'stats', text);
+  }
+  for (const text of ['把系统音量调到一半', '把这个文件删了', '给 QQ 100000002 发消息：示例']) {
+    assert.equal(route(text)?.kind, 'approval', text);
+  }
+  assert.equal(route('用 Carbon（Medium）分析这份方案').model, 'gemini-4-carbon-medium');
+  assert.equal(route('用 Neon 的 Low 帮我搜一下背景资料').model, 'gemini-4-neon-low');
+  assert.equal(route('我想让你帮我在网上查一下月相')?.kind, 'search');
+  assert.equal(route('帮我总结本群今天聊了什么')?.kind, 'summary');
+  assert.equal(route('分析近七天群内发言趋势')?.model, 'gemini-4-carbon-medium');
+});
+
+test('fixed decimal totals and descriptive statistics exclude ambiguous non-numeric requests', () => {
+  const p = route('算一下 0.1、0.2、0.3 的平均数和中位数');
+  assert.equal(p.kind, 'numbers');
+  assert.equal(p.model, '');
+  assert.equal(p.numeric.平均数, 0.2);
+  assert.equal(p.numeric.合计, '0.6');
+  assert.equal(numberStats('求和 -0.5,0.2,0.1').合计, '-0.2');
+  assert.equal(numberStats('中位数 7,8,4,5').中位数, 6);
+  assert.equal(numberStats('求 1 2 3 的样本标准差').样本标准差, 1);
+  for (const input of ['平均数 2,3,4分和7', '平均 2kg、3g', '平均数 2,3,4%', '平均 1,000', '求和 1,,2', '平均 3/4 和 4/5']) {
+    assert.equal(numberStats(input), null);
+  }
 });

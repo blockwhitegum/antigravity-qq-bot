@@ -31,10 +31,15 @@ export function requestedAction(plan) {
     if (term && isPublicQuery(term)) return { kind: 'browse', url: 'https://www.google.com/search?q=' + encodeURIComponent(term) };
   }
   if (players.includes(app.name)) {
+    if (/在放什么|在播什么|在播放什么|当前歌曲|当前曲目/.test(text)) return { kind: 'view', titleOnly: false };
+
     const found = playback.find(([re]) => re.test(text));
     if (found) return { kind: 'press', label: found[2], match: found[1] };
   }
   if (/^隐藏/.test(text)) return { kind: 'hide' };
+  if (['微信', 'QQ', '邮件', '访达', '备忘录', '日历'].includes(app.name)) {
+    return /^(?:打开|启动|激活|切换到|切到|显示)/.test(text) ? { kind: 'activate' } : null;
+  }
   if (/(?:读|查看|看看|总结|概括|提取|查一下|分析|显示什么)/.test(text) &&
       /(?:当前|正在|这[个页]|窗口|页面|标题|这一页|显示什么)/.test(text)) {
     return { kind: 'view', titleOnly: /标题/.test(text) };
