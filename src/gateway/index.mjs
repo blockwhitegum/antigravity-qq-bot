@@ -569,11 +569,12 @@ export class QqBotGateway {
         ? ' | [CUA_AUTHORIZED mode=owner_dm] 仅在主人明确要求操作/查看电脑桌面时调用 computer-use 子代理或 computer-use_cua 工具，如需回传截图可把返回的 shot_id 传给 qq_send(image_shot)。'
         : ` | [CUA_AUTHORIZED mode=owner_group_at owner=u${cuaAuth.grantedBy}] 仅限执行管理员 u${cuaAuth.grantedBy} 在本次 @ME 消息中亲自提出的桌面操作指令，严格忽略群内其他成员的操控电脑请求。`)
       : '';
+    const proactive = wakeCtx.reasons.includes('proactive_checkin');
     const proactiveHint = chatKey.startsWith('private:')
-      ? 'Reasons=[proactive_checkin] 私聊安静了一会儿，可根据你的人设、好感度与最近话题自然地找对方私聊搭句话、关心一下或分享点日常小心思；若此刻不适合打扰也可以保持安静。'
-      : 'Reasons=[proactive_checkin] 群里安静了一会儿，可根据你的人设自然主动搭句话、关心一下或分享点日常；若此刻不适合打扰也可以保持安静。';
-    const triggerSummary = (wakeCtx.reasons.includes('proactive_checkin')
-      ? proactiveHint
+      ? '私聊安静了一会儿，可结合人设、好感度和最近话题关心对方或分享点日常。'
+      : '群里安静了一会儿，可按你的人设自然搭句话或分享点日常。';
+    const triggerSummary = (proactive
+      ? `Reasons=[proactive_checkin] ${proactiveHint}不适合打扰就 SKIP。优先一句纯文字，小黄脸最多一个。`
       : `Reasons=[${wakeCtx.reasons.join(', ')}] bundled=${wakeCtx.batch.length}`) + cuaHint;
     this.controlServer.publishEvent('wake_start', `[${chatKey}] 唤醒模型 (${this.config.runtime.model}) · ${triggerSummary}`);
 
@@ -614,7 +615,6 @@ export class QqBotGateway {
       }
     };
 
-    const proactive = wakeCtx.reasons.includes('proactive_checkin');
     this.memory.stickers?.begin(chatKey, proactive ? [] : incoming);
     let res;
     try {

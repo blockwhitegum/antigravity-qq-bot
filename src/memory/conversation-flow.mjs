@@ -40,6 +40,10 @@ export function focusConversation(memory, chatKey, {
   const currentTopic = human.some((m) => REST_TOPIC.test(m.content) || greeting(m));
   const nearby = recentMessages.filter((m) =>
     m.seq < firstSeq && m.tsMs >= nowMs - RECENT_MS && m.tsMs <= nowMs);
+  const lastSelf = recentMessages.findLast((m) => m.isSelf && m.tsMs <= nowMs);
+  if (lastSelf && nowMs - lastSelf.tsMs < 120_000 && lastSelf.content?.includes('[表情:')) {
+    hints.push('刚用过小黄脸，除非对方点名要，这次优先用文字');
+  }
   const replyingAboutRest = currentTopic || (quoted && REST_TOPIC.test(quoted.content)) || nearby.some((m) =>
     !m.isSelf && m.tsMs >= nowMs - 120_000 && REST_TOPIC.test(m.content));
   const alreadyAsked = recentMessages.some((m) => m.isSelf && m.tsMs >= nowMs - RECENT_MS &&

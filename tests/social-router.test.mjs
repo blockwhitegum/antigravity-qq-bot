@@ -413,6 +413,12 @@ test('Gateway _handleWake uses distinct proactive_checkin prompts for private DM
     assert.match(dmPrompt, /私聊安静了一会儿/);
     assert.doesNotMatch(dmPrompt, /群里安静了一会儿/);
     assert.match(grpPrompt, /群里安静了一会儿/);
+    for (const prompt of [dmPrompt, grpPrompt]) {
+      assert.ok(prompt.startsWith('Reasons=[proactive_checkin]'));
+      assert.match(prompt, /SKIP.*优先一句纯文字，小黄脸最多一个/);
+    }
+    await gw._handleWake('group:200000001', { reasons: ['at_mention'], batch: [], wakeMs: Date.now() });
+    assert.doesNotMatch(captured.at(-1).triggerSummary, /小黄脸最多一个/);
   } finally {
     gw.router.stopAll();
     mem.close();

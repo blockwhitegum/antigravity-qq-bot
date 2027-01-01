@@ -71,6 +71,21 @@ test('Presence ignores other chats, self, stale/future rows and the entire curre
   assert.doesNotMatch(pack([fresh]).text, /也在聊/);
 });
 
+test('a recent self face nudges only the next local reply, including across a cached turn', (t) => {
+  const { add, pack } = fixture(t);
+  add('[表情:微笑]', 8, { isSelf: true, chatKey: dm });
+  add('[表情:偷笑]', 121, { isSelf: true });
+  const before = pack([add('[表情:爱心]', 7)]);
+  assert.doesNotMatch(before.text, /刚用过小黄脸/);
+  add('咦[表情:惊讶]', 6, { isSelf: true });
+  const first = add('接着说', 4);
+  const delta = pack([first], { cursor: before });
+  assert.match(delta.text, /刚用过小黄脸，除非对方点名要/);
+  assert.match(pack([first]).text, /刚用过小黄脸/);
+  add('好呀', 2, { isSelf: true });
+  assert.doesNotMatch(pack([add('继续')], { cursor: delta }).text, /刚用过小黄脸/);
+});
+
 test('A real greeting, a sleep question and a human-led follow-up stay on topic', (t) => {
   const { add, pack } = fixture(t);
   add('换个话题', 45);
