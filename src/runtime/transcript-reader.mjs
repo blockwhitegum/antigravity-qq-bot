@@ -264,6 +264,8 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
   let outputTokens = 0;
   let plannerRounds = 0;
   let assistantText = '';
+  let finalText = '';
+  const models = new Set();
   let failedTools = 0;
   let confirmedSends = 0;
   let failedSends = 0;
@@ -275,7 +277,8 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
 
   for (let idx = 0; idx < slice.length; idx += 1) {
     const step = slice[idx];
-    const needsFull = Array.isArray(step.truncated_fields) && step.truncated_fields.includes('thinking');
+    const clippedReply = step.type === 'PLANNER_RESPONSE' && step.truncated_fields?.includes('content');
+    const needsFull = clippedReply || (Array.isArray(step.truncated_fields) && step.truncated_fields.includes('thinking'));
     const resolved = needsFull ? (getFullStep(step.step_index) || step) : step;
 
     if (resolved.type === 'GENERIC' && resolved.status === 'DONE' && typeof resolved.content === 'string') {
@@ -295,7 +298,15 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
 
     if (resolved.type === 'PLANNER_RESPONSE') {
       plannerRounds += 1;
-      if (resolved.model) model = String(resolved.model);
+      if (resolved.model) {
+        model = String(resolved.model);
+        models.add(model);
+      }
+      // An interim "I'll look that up" or an incomplete tool round must
+      // never become the reply of a standalone task.
+      finalText = idx === slice.length - 1 && resolved.status === 'DONE' &&
+        !resolved.tool_calls?.length && !(clippedReply && resolved === step) &&
+        typeof resolved.content === 'string' ? resolved.content.trim() : '';
       const inTok = Number(resolved.input_tokens || 0);
       const cacheTok = Number(resolved.cache_read_tokens || 0);
       const outTok = Number(resolved.output_tokens || 0);
@@ -389,6 +400,8 @@ export function extractTurnTranscript(conversationId, turnIndex = 1, { appDataDi
     confirmedMutations,
     terminalError: slice.at(-1)?.type === 'ERROR_MESSAGE',
     assistantText,
+    finalText,
+    models: [...models],
     totals: {
       inputTokens,
       cacheReadTokens,

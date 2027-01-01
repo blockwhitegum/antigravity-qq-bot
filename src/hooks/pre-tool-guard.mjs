@@ -266,6 +266,11 @@ export function evaluatePreToolUse(
   } = {}
 ) {
   const lastInput = String(payload?.lastUserInput ?? '');
+  if (!managedInfo.managed && lastInput.startsWith('[QQ_TASK_CHECK ')) {
+    if (allowWebSearch && lastInput.startsWith('[QQ_TASK_CHECK search]') &&
+        payload?.toolCall?.name === 'search_web') return { decision: 'allow' };
+    return { decision: 'deny', reason: 'Only the fixed model check is allowed.' };
+  }
   const looksLikeConsolidator =
     (managedInfo.managed && String(managedInfo.chatKey || '').startsWith('consolidate:')) ||
     lastInput.startsWith('[SLEEP_TIME_CONSOLIDATION');

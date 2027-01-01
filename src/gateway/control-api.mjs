@@ -14,6 +14,7 @@ import { resolveChatFrame, packChatTurn, sharedGroupsForChat } from '../memory/c
 import { parsePromptSections } from '../runtime/transcript-reader.mjs';
 import { renderManagementWebUi } from './webui.mjs';
 import { serveCollections } from './collections-api.mjs';
+import { ModelChecks } from '../runtime/task-session.mjs';
 
 function readBody(req, maxBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
@@ -51,6 +52,7 @@ export class ControlApiServer {
     this.server = null;
     this.sseClients = new Set();
     this.recentEvents = [];
+    this.modelChecks = new ModelChecks();
   }
 
   publishEvent(type, summary, data = {}) {
@@ -151,6 +153,13 @@ export class ControlApiServer {
       }
 
       try {
+        if (req.method === 'POST' && url.pathname === '/api/tasks/probe') {
+          if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
+            return sendJson(res, 401, { ok: false, error: 'Local control header required.' });
+          }
+          const body = JSON.parse((await readBody(req, 512)) || '{}');
+          return sendJson(res, 200, await this.modelChecks.check(this.gateway.runtime, body));
+        }
         if (url.pathname.startsWith('/api/collections/')) {
           if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
             return sendJson(res, 401, { ok: false, error: 'Local control header required.' });
