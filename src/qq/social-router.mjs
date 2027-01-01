@@ -180,6 +180,11 @@ export class SocialRouter {
       return { shouldWake: false, reason: 'quiet_or_muted', priority: 0 };
     }
 
+    if (/^\/(?:任务|task)(?:[\s:：]|$)/i.test(text) && !replyTargetIsOther && !evt.atUserIds?.length &&
+        this.config.runtime?.mode === 'antigravity' && this.config.runtime?.tasks?.access !== 'off') {
+      return { shouldWake: true, reason: 'task_command', priority: 9 };
+    }
+
     // Bot name / alias mention (includes auto-extracted persona character names)
     if (triggers.nameMention !== false && text) {
       const lower = text.toLowerCase();
@@ -410,7 +415,7 @@ export class SocialRouter {
     const nowMs = this.now();
     const reasons = [...st.pendingReasons];
     const isExplicitDirect = reasons.some(
-      (r) => r === 'at_mention' || r === 'reply_to_bot' || r === 'poke_self' || r === 'private_message' || r.startsWith('name:')
+      (r) => r === 'at_mention' || r === 'reply_to_bot' || r === 'poke_self' || r === 'private_message' || r === 'task_command' || r.startsWith('name:')
     );
     const gate = this.globalMuteUntilMs > nowMs || !isChatAllowed(this.config, chatKey)
       ? { ok: false, reason: this.globalMuteUntilMs > nowMs ? 'global_muted' : 'not_whitelisted' }

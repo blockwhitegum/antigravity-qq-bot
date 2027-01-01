@@ -54,6 +54,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   runtime: {
     mode: 'antigravity',
     model: 'gemini-helium-low',
+    // Distribute owner-only. Opt in to all explicitly allowed chats locally.
+    tasks: { access: 'owner', maxPerHour: 24, timeoutMs: 90_000 },
     modelPinned: false,
     consolidatorModel: 'gemini-helium-medium',
     allowWebSearch: true,

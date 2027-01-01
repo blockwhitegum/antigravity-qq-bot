@@ -36,6 +36,11 @@
   "runtime": {
     "mode": "antigravity",
     "model": "gemini-helium-low",
+    "tasks": {
+      "access": "owner",
+      "maxPerHour": 24,
+      "timeoutMs": 90000
+    },
     "consolidatorModel": "gemini-helium-medium",
     "ownerReadOtherDms": true,
     "responderProfile": "qq-responder",
