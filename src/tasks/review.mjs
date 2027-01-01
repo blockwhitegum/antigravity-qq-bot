@@ -4,6 +4,15 @@ import { auditOutboundText, mdToPlain } from '../qq/text-utils.mjs';
 import { containsSticker } from '../qq/sticker-command.mjs';
 import { stillAuthorized } from './policy.mjs';
 
+// A OneBot action can return success without a message ID. Both task
+// replies and confirmed drafts are single bubbles, never retry either.
+export function confirmedTaskSend(receipt) {
+  return receipt?.ok === true && !receipt.partial && Array.isArray(receipt.sentIds) &&
+    receipt.sentIds.length === 1 && Boolean(String(receipt.sentIds[0] ?? '').trim()) &&
+    Array.isArray(receipt.sentTexts) && receipt.sentTexts.length === 1 &&
+    typeof receipt.sentTexts[0] === 'string' && Boolean(receipt.sentTexts[0].trim());
+}
+
 // Only a directly addressed plain-text instruction can offer a Send
 // button. No display-name lookup, LLM rewrite, copied quote or CQ segment.
 export function exactDraft(config, request, source, secrets = []) {
@@ -76,7 +85,7 @@ export class ReviewQueue {
   async deliver({ target, text }) {
     try {
       const sent = await this.gateway.handleMcpSend({ chat_key: target, messages: [text] });
-      if (sent.ok && !sent.partial && sent.sentIds?.[0] && sent.sentTexts?.[0] === text) {
+      if (confirmedTaskSend(sent) && sent.sentTexts[0] === text) {
         return { ok: true, decision: 'send' };
       }
     } catch {}

@@ -132,6 +132,25 @@ test('model mismatch, missing search evidence, timeout and unconfirmed delivery 
   assert.equal(chats.length, 0);
 });
 
+test('a success without a message ID confirms neither a task reply nor a one-time forward', async t => {
+  const { g, wake } = fixture(t);
+  let attempts = 0;
+  g.onebotHttp.call = async () => { attempts++; return {}; };
+  await wake('今天群里有多少条消息');
+  assert.equal(g.tasks.last.delivered, false);
+  assert.equal(g.tasks.last.state, 'DELIVERY_UNCONFIRMED');
+  assert.equal(g.tasks.previous.size, 0);
+  assert.equal(attempts, 1);
+  await wake('发给 QQ ' + member + '：示例', owner);
+  const [item] = g.tasks.reviews.list();
+  const decision = { id: item.id, decision: 'send', ...item.draft };
+  const result = await g.tasks.reviews.decide(decision);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /未确认送达/);
+  assert.equal((await g.tasks.reviews.decide(decision)).ok, false);
+  assert.equal(attempts, 3);
+});
+
 test('a revoked task cannot respond, keep running desktop tools or consume a second quota slot', async t => {
   const { g, wake, complete, sent, prompts } = fixture(t);
   g.config.runtime.tasks.maxPerHour = 1;

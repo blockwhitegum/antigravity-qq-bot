@@ -7,7 +7,7 @@ import { DesktopJob } from './desktop.mjs';
 import { prepareTask } from './materials.mjs';
 import { taskAccess, stillAuthorized } from './policy.mjs';
 import { buildTaskPrompt, clarify, taskAnswer } from './prompt.mjs';
-import { ReviewQueue } from './review.mjs';
+import { confirmedTaskSend, ReviewQueue } from './review.mjs';
 import { planTask, describePlan } from './routing.mjs';
 import { bindTask } from './session-guard.mjs';
 
@@ -155,13 +155,13 @@ export class TaskRunner {
     return taskAnswer(p, job.result, job.desktop?.receipt, job.ticket);
   }
 
-  record(job, receipt, state) {
+  record(job, receipt, state, delivered) {
     const { plan: p, result, started, tokens, episodeId } = job;
     const t = result?.transcript;
     this.last = {
       kind: p.kind, requestedModel: p.model || '', actualModel: result?.actualModel || '',
       state, tsMs: Date.now(), elapsedMs: Date.now() - started,
-      delivered: Boolean(receipt?.ok && !receipt.partial), archived: result?.archived ?? null,
+      delivered, archived: result?.archived ?? null,
     };
     // No desktop ticket, file bodies, scraped pages, tool arguments or
     // unrelated context in the management feed and the durable trace.
@@ -173,7 +173,7 @@ export class TaskRunner {
       toolCalls: t?.toolCalls.map(c => ({ name: c.name, status: c.status, args: {} })),
       actualInputTokens: t?.totals?.inputTokens, actualOutputTokens: t?.totals?.outputTokens,
       actualCacheReadTokens: t?.totals?.cacheReadTokens, latencyMs: this.last.elapsedMs,
-      sentMessages: receipt?.sentTexts || [],
+      sentMessages: delivered ? receipt.sentTexts : [],
     });
   }
 
@@ -209,9 +209,9 @@ export class TaskRunner {
         });
       } catch {} // Delivery is ambiguous. Never retry or fall through to chat.
       if (this.stopped) return;
-      const delivered = receipt?.ok && !receipt.partial && receipt.sentTexts?.length;
+      const delivered = confirmedTaskSend(receipt);
       if (!delivered) state = receipt?.partial ? 'PARTIAL_SEND' : 'DELIVERY_UNCONFIRMED';
-      const traceId = this.record(job, receipt, state);
+      const traceId = this.record(job, receipt, state, delivered);
       if (!delivered || job.result?.ok === false || [clarify.search, clarify.failure, clarify.desktopFailure].includes(answer)) {
         return g._reportTurnFailure(p.chatKey, state, traceId);
       }
