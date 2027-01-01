@@ -65,11 +65,13 @@ export class TaskRunner {
   // ambient chatter and ordinary conversational bursts on the old path.
   // The social router rechecks authorization and quota for each later wake.
   batchSize(chatKey, batch) {
-    if (batch.length < 2 || !chatKey.startsWith('group:')) return batch.length;
+    if (batch.length < 2) return batch.length;
+    const dm = chatKey.startsWith('private:');
     let direct = null;
     let task = false;
     for (const [i, m] of batch.entries()) {
-      if (!m.wakeReason || m.addressedToPeer || !(m.atSelf || m.wakeReason === 'reply_to_bot' ||
+      if (!m.wakeReason || m.addressedToPeer || m.isPoke || !(m.atSelf ||
+          (dm && m.wakeReason === 'private_message') || m.wakeReason === 'reply_to_bot' ||
           m.wakeReason === 'task_command' || m.wakeReason.startsWith('name:'))) continue;
       const next = Boolean(this.plan(chatKey, [m], [m.wakeReason]));
       if (direct && (next || task) && (next && task || direct !== m.userId)) return i;

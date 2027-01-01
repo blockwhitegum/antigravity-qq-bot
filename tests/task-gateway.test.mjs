@@ -284,6 +284,36 @@ test('saving task access and generating the local confirmation token use private
   assert.equal(fs.statSync(path.join(dir, 'control-token')).mode & 0o777, 0o600);
 });
 
+test('two separate private tasks run in order while conversational fragments stay bundled', async t => {
+  const { g, prompts, sent, complete, chats } = fixture(t);
+  const chatKey = 'private:' + member;
+  const add = content => {
+    const m = { userId: member, content, chatKey, msgId: 'dm-' + content.length };
+    m.seq = g.memory.ingestMessage(m).seq;
+    g.router.handleIncomingMessage(m);
+  };
+  let now = Date.now();
+  g.router.now = () => now;
+  g.runtime.waitForIdle = async () => complete('有依据的结果');
+  add('查一下候鸟迁徙');
+  add('用 Carbon Low 规划一条徒步路线');
+  await g.router._flushWake(chatKey);
+  assert.equal(g.router.snapshot().chats[chatKey].bufferedCount, 1);
+  now += 5000;
+  await g.router._flushWake(chatKey);
+  assert.deepEqual(prompts.map(p => p.model), ['gemini-4-neon-low', 'gemini-4-carbon-low']);
+  assert.doesNotMatch(prompts[0].prompt, /徒步路线/);
+  assert.doesNotMatch(prompts[1].prompt, /候鸟/);
+  assert.equal(sent.length, 2);
+  now += 5000;
+  add('我刚才');
+  add('在路上看到一只小鸟');
+  await g.router._flushWake(chatKey);
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0].incomingSeqs.length, 2);
+  assert.equal(g.router.snapshot().chats[chatKey].bufferedCount, 0);
+});
+
 test('two simultaneous group tasks survive debounce as separate quota-checked wakes', async t => {
   const { g, prompts, sent, complete } = fixture(t);
   const add = (userId, content, atSelf = true) => {
