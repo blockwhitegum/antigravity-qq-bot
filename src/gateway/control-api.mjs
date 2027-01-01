@@ -164,7 +164,11 @@ export class ControlApiServer {
           if (req.method === 'POST') {
             const body = JSON.parse((await readBody(req, url.pathname === '/api/tasks/reviews' ? 8192 : 512)) || '{}');
             if (url.pathname === '/api/tasks/probe') return sendJson(res, 200, await this.modelChecks.check(this.gateway.runtime, body));
-            if (url.pathname === '/api/tasks/reviews') return sendJson(res, 200, await this.gateway.tasks.reviews.decide(body));
+            if (url.pathname === '/api/tasks/reviews') {
+              const result = await this.gateway.tasks.reviews.decide(body);
+              this.publishEvent('task_review', result.ok ? '已处理本机确认请求' : '确认未完成，请核对请求');
+              return sendJson(res, 200, result);
+            }
             if (url.pathname === '/api/mcp/app') return sendJson(res, 200, await this.gateway.tasks.appRequest(body));
           }
           return sendJson(res, 404, { ok: false });

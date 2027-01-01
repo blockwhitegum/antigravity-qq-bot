@@ -1,4 +1,5 @@
 // Self-contained management UI with no build step.
+import { taskPanel, installTaskCenter } from './tasks-ui.mjs';
 import { collectionPanel, collectionStyles, installCollections } from './collections-ui.mjs';
 
 export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
@@ -133,7 +134,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
     <button class="nav-btn" data-tab="memory" onclick="switchTab('memory')">🗂️ 四层记忆管理</button>
     <button class="nav-btn" data-tab="collections" onclick="switchTab('collections')">📚 书库与表情</button>
     <button class="nav-btn" data-tab="persona" onclick="switchTab('persona')">✨ 人格设定工作室</button>
-    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ QQ 与系统配置</button>
+    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">⚙️ QQ 与系统配置<span id="taskCount"></span></button>
     <button class="nav-btn" data-tab="simulator" onclick="switchTab('simulator')">🧪 上下文沙盒调试</button>
 
     <div class="side-footer">
@@ -374,6 +375,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
 
       <!-- TAB 5: SETTINGS & MODEL -->
       <section class="tab" id="tab-settings">
+        ${taskPanel}
         <div class="card">
           <h3>
             <span>🐧 原生 NTQQ 协议引擎 &amp; 桌面操控 (Computer Use) 实时自检</span>
@@ -505,7 +507,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <div class="row mt8">
               <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input id="cfgKeepDisplayAwake" type="checkbox" style="width:auto" /> 防息屏保活（物理屏幕 0 亮度常黑时不进入系统休眠/自动锁屏）</label>
             </div>
-            <div class="muted mt8">开启桌面操控后仅对管理员私聊（及可选群内管理员 @机器人）生效，且需在 macOS「隐私与安全性」为 Antigravity / MacCuaHelper 开启辅助功能与录屏权限。</div>
+            <div class="muted mt8">完整桌面操控仍限主人私聊和已开启的主人群内 @。独立任务只可操作点名应用，受上方任务权限和桌面总开关限制。</div>
           </div>
         </div>
         <div class="row">
@@ -524,6 +526,7 @@ export function renderManagementWebUi(defaultChatKey = 'group:123456789') {
             <input id="simUserId" value="10001" placeholder="模拟发言者 QQ" style="width:140px" />
             <input id="simSender" value="测试群友" placeholder="发言者昵称" style="width:150px" />
             <input id="simText" placeholder="输入一句模拟群消息，例如：@你 你觉得电子工程和音乐有什么共同点？" style="flex:1" />
+            <label><input id="simAt" type="checkbox" style="width:auto" checked /> @ 机器人</label>
             <button class="btn sec" onclick="simPreview(false)">👁️ 仅预览上下文 (0 Token)</button>
             <button class="btn" onclick="simPreview(true)">📥 写入归档并预览</button>
           </div>
@@ -573,6 +576,7 @@ function switchTab(name) {
   if (name === 'settings') loadSettingsTab();
 }
 
+const taskCenter = (${installTaskCenter.toString()})(api, toast, refreshAll);
 const loadCollections = (${installCollections.toString()})(api, esc, token);
 
 const NTQQ_DIRECT = 'http://127.0.0.1:3191';
@@ -687,6 +691,7 @@ async function ntqqToggleGroup(groupId) {
 async function refreshAll() {
   const ck = getChatKey();
   const st = await api('/api/status?chatKey=' + encodeURIComponent(ck));
+  taskCenter.render(st.runtime?.tasks);
   const ob = st.onebot || {};
   const online = Boolean(ob.reverseWsConnected || ob.forwardWsConnected);
   const dot = document.getElementById('dotOneBot');
@@ -1129,6 +1134,7 @@ async function loadSettingsTab() {
   const r = await api('/api/config');
   if (!r.ok) return;
   const c = r.config;
+  taskCenter.load(c.runtime?.tasks);
   document.getElementById('cfgChatModel').value = c.runtime?.model || 'gemini-helium-low';
   document.getElementById('cfgConsModel').value = c.runtime?.consolidatorModel || 'gemini-helium-medium';
   document.getElementById('cfgMaxEpTurns').value = c.runtime?.maxEpisodeTurns ?? 6;
@@ -1175,6 +1181,7 @@ async function saveSettings() {
       }
     },
     runtime: {
+      tasks: taskCenter.patch(),
       model: document.getElementById('cfgChatModel').value,
       consolidatorModel: document.getElementById('cfgConsModel').value,
       maxEpisodeTurns: Number(document.getElementById('cfgMaxEpTurns').value) || 6,
@@ -1209,11 +1216,13 @@ async function simPreview(persist) {
       userId: document.getElementById('simUserId').value.trim() || '10001',
       senderName: document.getElementById('simSender').value.trim() || '测试群友',
       content: document.getElementById('simText').value.trim(),
+      atSelf: document.getElementById('simAt').checked,
       persist
     })
   });
   if (!r.ok) { toast('失败: ' + r.error); return; }
   document.getElementById('simOut').innerHTML =
+    '<div class="tag">' + esc(taskCenter.desc(r.task)) + '</div><p class="muted">仅预览，不会执行任务。下方是普通聊天的上下文对照。</p>' +
     '<div class="muted" style="margin-bottom:8px">总估算 Token: <strong>' + r.frame.tokensEst + '</strong> (+ ~' + r.toolSchemaTokensEst + ' 工具 Schema) · 自动预召回命中: ' + (r.autoRecalls?.length || 0) + ' 条</div>' +
     (r.sections || []).map((s) =>
       '<div class="ctx-section"><div class="ctx-head"><span>[' + esc(s.name) + ']</span><span class="muted">' + s.chars + ' 字符 · ~' + s.tokensEst + ' tok</span></div><div class="ctx-body">' + esc(s.content) + '</div></div>'
@@ -1239,7 +1248,7 @@ function connectSse() {
       try {
         const evt = JSON.parse(e.data);
         appendFeed(evt);
-        if (evt.type === 'turn_done' || evt.type === 'message_in') refreshAll();
+        if (['turn_done', 'message_in', 'task_start', 'turn_error', 'task_review'].includes(evt.type)) refreshAll();
       } catch {}
     };
   } catch {}

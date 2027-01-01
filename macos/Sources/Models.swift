@@ -169,6 +169,7 @@ struct GatewayStatus: Codable {
     }
 
     struct RuntimeStatus: Codable {
+        var tasks: TaskStatus?
         var mode: String?
         var model: String?
         var consolidatorModel: String?
@@ -450,6 +451,7 @@ struct AppConfigPayload: Codable {
     }
 
     struct RuntimeBlock: Codable {
+        var tasks: TaskOptions?
         var model: String?
         var consolidatorModel: String?
         var maxEpisodeTurns: Int?
@@ -480,6 +482,7 @@ struct ConfigResponse: Codable {
 }
 
 struct SimulatorResponse: Codable {
+    var task: TaskRoute?
     var ok: Bool?
     var error: String?
     var toolSchemaTokensEst: Int?
@@ -491,6 +494,68 @@ struct SimulatorResponse: Codable {
         var tokensEst: Int?
         var text: String?
     }
+}
+
+struct TaskOptions: Codable {
+    var access: String?
+    var maxPerHour: Int?
+}
+
+struct TaskRoute: Codable {
+    var kind: String
+    var model: String?
+    var reason: String?
+    var app: String?
+
+    var label: String {
+        let title = ["chat": "普通聊天", "analysis": "分析", "document": "指定资料",
+                     "url": "阅读链接", "search": "联网检索", "stats": "消息统计",
+                     "approval": "主人确认", "clarify": "需要补充或权限不足", "desktop": "指定应用"]
+        return [title[kind] ?? kind, app ?? "", model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+struct TaskStatus: Codable {
+    var access: String
+    var pending: Int
+    var active: [TaskRoute]
+    var budget: Budget
+    var last: Last?
+
+    struct Budget: Codable {
+        var limit: Int
+        var used: Int
+    }
+
+    struct Last: Codable {
+        var kind: String
+        var requestedModel: String
+        var actualModel: String
+        var elapsedMs: Double
+        var state: String
+        var delivered: Bool
+        var archived: Bool?
+    }
+}
+
+struct TaskReview: Decodable, Identifiable {
+    let id: String
+    let chatKey: String
+    let userId: String
+    let request: String
+    let expiresAtMs: Double
+    let draft: Draft?
+
+    struct Draft: Decodable {
+        let target: String
+        let text: String
+    }
+}
+
+struct TaskReviewResult: Decodable {
+    let ok: Bool
+    let pending: [TaskReview]?
+    let error: String?
 }
 
 struct AnyCodableValue: Codable {

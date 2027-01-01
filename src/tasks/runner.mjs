@@ -91,7 +91,11 @@ export class TaskRunner {
     const { plan: p, started, deadline } = job;
     const g = this.gateway;
     if (p.kind === 'clarify') return clarify[p.reason] || clarify.failure;
-    if (p.kind === 'approval') return this.reviews.add(p) ? clarify.approval : clarify.busy;
+    if (p.kind === 'approval') {
+      if (!this.reviews.add(p)) return clarify.busy;
+      g.controlServer.publishEvent('task_review', '有新的请求需要主人确认');
+      return clarify.approval;
+    }
     if (p.app && this.desktop) return clarify.busy;
     if (p.model && this.budget().remaining === 0) return clarify.limit;
     if (p.app) {

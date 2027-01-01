@@ -17,6 +17,11 @@ final class BackendClient: ObservableObject {
     @Published var ntqqDaemonOnline: Bool = false
 
     @Published var gatewayStatus: GatewayStatus?
+    @Published var taskAccess = "owner"
+    @Published var taskLimit = 24
+    @Published var taskReviews: [TaskReview] = []
+    @Published var taskReviewBusy = false
+    private var reviewVersion = 0
     @Published var selfCheckReport: SelfCheckReport?
     @Published var isRunningSelfCheck: Bool = false
     @Published var ntqqStatus: NtqqStatus = .empty
@@ -302,7 +307,7 @@ final class BackendClient: ObservableObject {
                 let ts = (obj["tsMs"] as? Double) ?? (Date().timeIntervalSince1970 * 1000)
                 liveEvents.insert(LiveEventItem(type: type, summary: summary, tsMs: ts), at: 0)
                 if liveEvents.count > 100 { liveEvents.removeLast(liveEvents.count - 100) }
-                if type == "turn_done" || type == "message_in" || type == "onebot_connected" || type == "onebot_disconnected" {
+                if ["turn_done", "turn_error", "task_start", "task_review", "message_in", "onebot_connected", "onebot_disconnected"].contains(type) {
                     await refreshAll()
                 }
             }
@@ -440,6 +445,9 @@ final class BackendClient: ObservableObject {
             gatewayOnline = true
             let st = try JSONDecoder().decode(GatewayStatus.self, from: data)
             gatewayStatus = st
+            if selectedTab == .settings, let count = st.runtime?.tasks?.pending, count != taskReviews.count {
+                await loadTaskReviews()
+            }
             if let sc = st.selfCheck {
                 selfCheckReport = sc
             }
@@ -787,6 +795,8 @@ final class BackendClient: ObservableObject {
             ownerQQ = c.ownerQQ ?? ""
             botNamesText = (c.botNames ?? []).joined(separator: ", ")
             chatModel = c.runtime?.model ?? "gemini-helium-low"
+            taskAccess = c.runtime?.tasks?.access ?? "owner"
+            taskLimit = min(120, max(1, c.runtime?.tasks?.maxPerHour ?? 24))
             consolidatorModel = c.runtime?.consolidatorModel ?? "gemini-helium-medium"
             maxEpisodeTurns = c.runtime?.maxEpisodeTurns ?? 6
             allowWebSearch = c.runtime?.allowWebSearch ?? true
@@ -806,13 +816,51 @@ final class BackendClient: ObservableObject {
         } catch {}
     }
 
-    func saveConfig(patch: [String: Any]) async {
+    @discardableResult func saveConfig(patch: [String: Any]) async -> Bool {
         do {
             let _ = try await fetchDecoded(AnyCodableValue.self, base: gatewayBase, path: "/api/config", method: "POST", bodyObj: patch)
             await refreshAll()
+            return true
         } catch {
             showToast("保存配置失败: \(error.localizedDescription)")
+            return false
         }
+    }
+
+    func loadTaskReviews() async {
+        reviewVersion += 1
+        let stamp = reviewVersion
+        do {
+            let result = try await fetchDecoded(TaskReviewResult.self, base: gatewayBase, path: "/api/tasks/reviews")
+            guard stamp == reviewVersion else { return }
+            taskReviews = result.pending ?? []
+        } catch {
+            if stamp == reviewVersion {
+                taskReviews = []
+                showToast("无法读取待确认的请求")
+            }
+        }
+    }
+
+    func decideTask(_ item: TaskReview, _ decision: String) async {
+        guard !taskReviewBusy else { return }
+        taskReviewBusy = true
+        defer { taskReviewBusy = false }
+        var args = ["id": item.id, "decision": decision]
+        if decision == "send" {
+            guard let draft = item.draft else { return }
+            args["target"] = draft.target
+            args["text"] = draft.text
+        }
+        do {
+            let result = try await fetchDecoded(TaskReviewResult.self, base: gatewayBase,
+                path: "/api/tasks/reviews", method: "POST", bodyObj: args, timeout: 25)
+            showToast(result.ok ? (decision == "send" ? "已确认送达" : "已处理，未发送") : (result.error ?? "处理失败"))
+        } catch {
+            showToast("状态未确认，请先核对 QQ 记录")
+        }
+        await loadTaskReviews()
+        await refreshAll()
     }
 
     func saveAllSettings() async {
@@ -836,6 +884,7 @@ final class BackendClient: ObservableObject {
             ],
             "runtime": [
                 "model": chatModel,
+                "tasks": ["access": taskAccess, "maxPerHour": taskLimit],
                 "consolidatorModel": consolidatorModel,
                 "maxEpisodeTurns": maxEpisodeTurns,
                 "allowWebSearch": allowWebSearch,
@@ -855,16 +904,16 @@ final class BackendClient: ObservableObject {
                 ],
             ],
         ]
-        await saveConfig(patch: patch)
-        showToast("配置已保存并热生效")
+        if await saveConfig(patch: patch) { showToast("配置已保存并热生效") }
     }
 
-    func runSimulator(userId: String, senderName: String, content: String, persist: Bool) async {
+    func runSimulator(userId: String, senderName: String, content: String, atSelf: Bool, persist: Bool) async {
         do {
             let resp = try await fetchDecoded(SimulatorResponse.self, base: gatewayBase, path: "/api/simulator/preview", method: "POST", bodyObj: [
                 "chatKey": chatKey,
                 "userId": userId,
                 "senderName": senderName,
+                "atSelf": atSelf,
                 "content": content,
                 "persist": persist,
             ])

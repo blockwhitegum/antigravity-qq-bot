@@ -28,6 +28,10 @@ struct OverviewWorkspaceView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                if let count = client.gatewayStatus?.runtime?.tasks?.pending, count > 0 {
+                    Button("有 \(count) 个独立任务需主人确认，前往查看") { client.selectedTab = .settings }
+                        .buttonStyle(GlassSecondaryButtonStyle())
+                }
                 if !client.gatewayOnline {
                     GlassCard {
                         HStack {
@@ -822,6 +826,7 @@ struct SettingsWorkspaceView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                TaskCenterView(client: client)
                 HStack(alignment: .top, spacing: 16) {
                     GlassCard {
                         VStack(alignment: .leading, spacing: 12) {
@@ -922,7 +927,7 @@ struct SettingsWorkspaceView: View {
                                 .toggleStyle(.checkbox)
                                 .font(.system(size: 12))
                             cuaDiagnosticsBanner
-                            Text("仅管理员私聊（及可选群内管理员 @机器人）可调用桌面操控；需在系统设置开启辅助功能与录屏权限。")
+                            Text("完整桌面操控仍限主人私聊与获准的主人群内 @。独立任务只执行点名应用的指定操作。")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(AuroraTheme.textMuted)
                         }
@@ -975,6 +980,7 @@ private struct LabeledField<Content: View>: View {
 struct SimulatorWorkspaceView: View {
     @ObservedObject var client: BackendClient
     @State private var userId = "10001"
+    @State private var atSelf = true
     @State private var senderName = "测试群友"
     @State private var text = "@你 你觉得电子工程和音乐有什么共同点？"
 
@@ -989,12 +995,13 @@ struct SimulatorWorkspaceView: View {
                             TextField("模拟 QQ", text: $userId).textFieldStyle(.roundedBorder).frame(width: 110)
                             TextField("昵称", text: $senderName).textFieldStyle(.roundedBorder).frame(width: 130)
                             TextField("模拟消息...", text: $text).textFieldStyle(.roundedBorder)
+                            Toggle("@ 机器人", isOn: $atSelf).toggleStyle(.checkbox)
                             Button("仅预览 (0 Token)") {
-                                Task { await client.runSimulator(userId: userId, senderName: senderName, content: text, persist: false) }
+                                Task { await client.runSimulator(userId: userId, senderName: senderName, content: text, atSelf: atSelf, persist: false) }
                             }
                             .buttonStyle(GlassSecondaryButtonStyle())
                             Button("写入并预览") {
-                                Task { await client.runSimulator(userId: userId, senderName: senderName, content: text, persist: true) }
+                                Task { await client.runSimulator(userId: userId, senderName: senderName, content: text, atSelf: atSelf, persist: true) }
                             }
                             .buttonStyle(AuroraPrimaryButtonStyle())
                         }
@@ -1004,6 +1011,10 @@ struct SimulatorWorkspaceView: View {
                 if let res = client.simulatorResult {
                     GlassCard {
                         VStack(alignment: .leading, spacing: 10) {
+                            if let route = res.task {
+                                Text("将使用  \(route.label)").fontWeight(.semibold)
+                                Text("预览不执行任务。下方为普通聊天的上下文对照。").foregroundStyle(AuroraTheme.textMuted)
+                            }
                             Text("总估算 Token: \(res.frame?.tokensEst ?? 0) (+ ~\(res.toolSchemaTokensEst ?? 0) 工具 Schema) · 自动预召回: \(res.autoRecalls?.count ?? 0) 条")
                                 .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(AuroraTheme.accentCyan)
                             ForEach(res.sections ?? []) { sec in
