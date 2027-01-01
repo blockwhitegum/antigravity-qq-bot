@@ -15,6 +15,7 @@ import { parsePromptSections } from '../runtime/transcript-reader.mjs';
 import { renderManagementWebUi } from './webui.mjs';
 import { serveCollections } from './collections-api.mjs';
 import { ModelChecks } from '../runtime/task-session.mjs';
+import { describePlan } from '../tasks/routing.mjs';
 
 function readBody(req, maxBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
@@ -153,12 +154,20 @@ export class ControlApiServer {
       }
 
       try {
-        if (req.method === 'POST' && url.pathname === '/api/tasks/probe') {
+        if (url.pathname.startsWith('/api/tasks/') || url.pathname === '/api/mcp/app') {
           if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
             return sendJson(res, 401, { ok: false, error: 'Local control header required.' });
           }
-          const body = JSON.parse((await readBody(req, 512)) || '{}');
-          return sendJson(res, 200, await this.modelChecks.check(this.gateway.runtime, body));
+          if (req.method === 'GET' && url.pathname === '/api/tasks/reviews') {
+            return sendJson(res, 200, { ok: true, pending: this.gateway.tasks.reviews.list() });
+          }
+          if (req.method === 'POST') {
+            const body = JSON.parse((await readBody(req, 512)) || '{}');
+            if (url.pathname === '/api/tasks/probe') return sendJson(res, 200, await this.modelChecks.check(this.gateway.runtime, body));
+            if (url.pathname === '/api/tasks/reviews') return sendJson(res, 200, await this.gateway.tasks.reviews.decide(body));
+            if (url.pathname === '/api/mcp/app') return sendJson(res, 200, await this.gateway.tasks.appRequest(body));
+          }
+          return sendJson(res, 404, { ok: false });
         }
         if (url.pathname.startsWith('/api/collections/')) {
           if (!this._isLoopbackRequest(req) || !this._isHeaderAuthorized(req)) {
@@ -389,6 +398,8 @@ export class ControlApiServer {
             userId: String(body.userId || '10001'),
             senderName: String(body.senderName || '测试群友'),
             isSelf: false,
+            atSelf: body.atSelf === true,
+            wakeReason: body.replyToBot === true ? 'reply_to_bot' : undefined,
             content: String(body.content || ''),
             tsMs: nowMs,
           };
@@ -414,6 +425,7 @@ export class ControlApiServer {
           return sendJson(res, 200, {
             ok: true,
             frame,
+            task: describePlan(this.gateway.tasks?.plan(chatKey, [mockMsg], [])),
             toolSchemaTokensEst: this.gateway.mcpBundle.schemaTokensEst,
             autoRecalls,
             sections: parsePromptSections(frame.text),

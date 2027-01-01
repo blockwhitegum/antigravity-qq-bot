@@ -191,7 +191,7 @@ export function createQqHubMcpServer({
       type: 'object',
       properties: {
         chat_key: { type: 'string' },
-        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'audio', 'file', 'url', 'book'] },
+        action: { type: 'string', enum: ['history', 'members', 'message_detail', 'forward', 'image', 'audio', 'file', 'url', 'book', 'app'] },
         limit: { type: 'integer' },
         before_seq: { type: 'integer' },
         msg_id: { type: 'string' },
@@ -209,6 +209,10 @@ export function createQqHubMcpServer({
       const action = String(args.action ?? '');
       if (!isChatAllowed(cfg, chatKey)) {
         return { ok: false, error: `Refused: ${chatKey} is not allowed by whitelist policy.` };
+      }
+      if (action === 'app') {
+        const rpc = await tryGatewayRpc('/api/mcp/app', { chat_key: chatKey, msg_id: args.msg_id, query: args.query });
+        return rpc.data || { ok: false, error: 'Standalone desktop task required.' };
       }
       if (action === 'book') {
         const rpc = await tryGatewayRpc('/api/mcp/book', { chat_key: chatKey, query: args.query, limit: args.limit });

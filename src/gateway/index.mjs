@@ -52,6 +52,7 @@ import { SocialRouter } from '../qq/social-router.mjs';
 import { inspectTrack, listeningGuide } from '../qq/music-listening.mjs';
 import { createQqHubMcpServer } from '../mcp/server.mjs';
 import { createRuntimeAdapter } from '../runtime/index.mjs';
+import { TaskRunner } from '../tasks/runner.mjs';
 import { ControlApiServer } from './control-api.mjs';
 
 export class QqBotGateway {
@@ -148,6 +149,7 @@ export class QqBotGateway {
       },
     });
 
+    this.tasks = new TaskRunner(this);
     this.controlServer = new ControlApiServer({
       config: this.config,
       token: this.controlToken,
@@ -356,11 +358,17 @@ export class QqBotGateway {
     this.onebotHttp.config = updated;
     this.router.config = updated;
     this.runtime.config = updated;
+    this.tasks.invalidate();
     this.mcpBundle.updateConfig(updated);
     this.controlServer.config = updated;
     this.reloadPersonaProfile();
     this._syncKeepDisplayAwake();
     return updated;
+  }
+
+  cuaHelperPath() {
+    return this.cuaHelperBin || process.env.QQ_BOT_CUA_HELPER_BIN ||
+      path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'bin', 'MacCuaHelper');
   }
 
   _syncKeepDisplayAwake() {
@@ -405,10 +413,7 @@ export class QqBotGateway {
       keepAwakePid: keepAwakeActive ? this.keepAwakeProc.pid : null,
     };
 
-    const helperPath =
-      this.cuaHelperBin ||
-      process.env.QQ_BOT_CUA_HELPER_BIN ||
-      path.join(os.homedir(), '.gemini', 'config', 'plugins', 'computer-use', 'bin', 'MacCuaHelper');
+    const helperPath = this.cuaHelperPath();
     const helperInstalled = Boolean(helperPath && fs.existsSync(helperPath));
     if (!helperInstalled) {
       return { ...base, helperInstalled: false, helperStatus: null };
@@ -542,14 +547,20 @@ export class QqBotGateway {
 
   async _runWake(chatKey, wakeCtx) {
     if (!isChatAllowed(this.config, chatKey)) return;
+    const incoming = wakeCtx.batch.filter((m) => !m.isSelf && !m.addressedToPeer && Number.isSafeInteger(m.seq) && m.seq > 0 &&
+      (!m.chatKey || m.chatKey === chatKey) && !isUserDenied(this.config, m.userId));
+    const task = this.tasks.plan(chatKey, incoming, wakeCtx.reasons);
+    if (task) {
+      this.memory.clearComputerUseGrant(chatKey);
+      return this.tasks.run(task);
+    }
+    this.tasks.previous.delete(chatKey);
     const personaText = loadPersonaText(this.config._meta.personaPath);
     const recentMessages = this.memory.getRecentMessages(chatKey, {
       limit: Number(this.config.memory?.workingWindowMessages) || 14,
     });
     // The last archived message can be our own reply to the previous wake.
     // Preserve the actual incoming batch across both model runtimes.
-    const incoming = wakeCtx.batch.filter((m) => !m.isSelf && !m.addressedToPeer && Number.isSafeInteger(m.seq) && m.seq > 0 &&
-      (!m.chatKey || m.chatKey === chatKey) && !isUserDenied(this.config, m.userId));
     const important = incoming.filter((m) => m.atSelf || m.replyToMsgId || chatKey.startsWith('private:'));
     const priority = important.slice(-3);
     const ownerAt = important.findLast((m) => m.atSelf && String(m.userId) === String(this.config.ownerQQ));
@@ -1639,6 +1650,7 @@ export class QqBotGateway {
         maxEpisodeTurns: this.config.runtime.maxEpisodeTurns,
         toolSchemaTokensEst: this.mcpBundle.schemaTokensEst,
         profileStats: this.runtime?.profileStats || null,
+        tasks: this.tasks.snapshot(),
         lastTurnFailure: this.lastTurnFailure,
         lastTurnSuccessMs: this.lastTurnSuccessMs,
         keepDisplayAwake: this.config.runtime?.keepDisplayAwake === true,
@@ -1655,6 +1667,7 @@ export class QqBotGateway {
   }
 
   async start({ skipSnowLumaDiscovery = false, startWs = true, startControl = true, startReverseWs = null } = {}) {
+    this.tasks.start();
     // Sync non-empty sidecar env whitelist/owner defaults onto disk config.json when disk fields are still empty
     try {
       const cfgPath = this.config._meta?.configPath;
@@ -1763,6 +1776,7 @@ export class QqBotGateway {
 
   async stop() {
     this._started = false;
+    this.tasks.stop();
     this._syncKeepDisplayAwake();
     if (this.consolidationTimer) clearInterval(this.consolidationTimer);
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
