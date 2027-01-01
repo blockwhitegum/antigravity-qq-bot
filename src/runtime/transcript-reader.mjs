@@ -74,6 +74,23 @@ function decodeArgument(value) {
   try { return JSON.parse(value); } catch { return value; }
 }
 
+// DONE describes the tool invocation. Empty replies and explicit search
+// failures are not evidence for a web answer. Inspect the envelope only,
+// without matching "error" in quoted articles or search terms.
+function hasWebResult(content) {
+  const body = String(content ?? '').replace(/^(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*/i, '').trim();
+  if (!body || /^(?:error(?:\s|:|$)|failed to (?:perform|search)|(?:web )?search (?:failed|unavailable)|no (?:search )?results(?:\s|[.!]|$)|tool (?:execution )?(?:failed|denied)|搜索失败|未找到搜索结果)/i.test(body)) return false;
+  if (body.startsWith('{') || body.startsWith('[')) {
+    try {
+      const obj = JSON.parse(body);
+      if (Array.isArray(obj)) return obj.length > 0;
+      if (obj.error || obj.ok === false || obj.success === false || Object.keys(obj).length === 0) return false;
+      if (Array.isArray(obj.results)) return obj.results.length > 0;
+    } catch {} // A citation or prose can also begin with a bracket.
+  }
+  return true;
+}
+
 export function decodeToolCall(tc, following) {
   const source = decodeArgument(tc.args) || {};
   const nested = tc.name === 'call_mcp_tool';
@@ -89,7 +106,8 @@ export function decodeToolCall(tc, following) {
       if (typeof obj?.ok === 'boolean') { receipt = obj; break; }
     } catch {}
   }
-  const failed = ['ERROR', 'INVALID'].includes(step?.status) || receipt?.ok === false;
+  const failed = ['ERROR', 'INVALID'].includes(step?.status) || receipt?.ok === false ||
+    (name === 'search_web' && step?.status === 'DONE' && !hasWebResult(step.content));
   const status = failed ? 'ERROR' : step?.status || 'PENDING';
   return { name, args, status, receipt };
 }

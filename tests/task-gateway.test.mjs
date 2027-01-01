@@ -39,13 +39,13 @@ function fixture(t) {
   g.onebotHttp.call = async (action, params) => { sent.push({ action, params }); return { message_id: 'sent-' + sent.length }; };
   const { session } = g.tasks;
   g.tasks.session = async (client, opts) => session(client, { ...opts, appDataDir: root });
-  const complete = (text, { search = true, actual } = {}) => {
+  const complete = (text, { search = true, actual, result = 'search result' } = {}) => {
     const logs = path.join(root, 'brain', 'synth-test-' + prompts.length, '.system_generated', 'logs');
     fs.mkdirSync(logs, { recursive: true });
     const step = { type: 'PLANNER_RESPONSE', model: actual || prompts.at(-1).model, status: 'DONE' };
     const steps = [
       ...(search ? [{ ...step, tool_calls: [{ name: 'search_web', args: { query: 'public' } }] },
-        { type: 'GENERIC', content: 'search result', status: 'DONE' }] : []),
+        { type: 'GENERIC', content: result, status: 'DONE' }] : []),
       { ...step, content: text },
     ];
     fs.writeFileSync(path.join(logs, 'transcript.jsonl'), steps.map(x => JSON.stringify(x)).join('\n'));
@@ -130,6 +130,20 @@ test('model mismatch, missing search evidence, timeout and unconfirmed delivery 
   assert.equal(prompts.length, 4);
   assert.equal(archived.length, 4);
   assert.equal(chats.length, 0);
+});
+
+test('search requires a result beyond the tool completion flag', async t => {
+  const { g, sent, wake, complete } = fixture(t);
+  const header = 'Created At: 2027-01-01\nCompleted At: 2027-01-01\n';
+  for (const body of ['', 'Search failed: offline', '{"results":[]}', '{"error":"timeout"}', 'No results found']) {
+    g.runtime.waitForIdle = async () => complete('unsupported', { result: header + body });
+    await wake('查查候鸟迁徙');
+    assert.equal(g.tasks.last.state, 'SEARCH');
+    assert.match(JSON.stringify(sent.at(-1)), /没查到能核实/);
+  }
+  g.runtime.waitForIdle = async () => complete('有结果', { result: header + 'The search for "error handling" returned these sources' });
+  await wake('查查错误处理');
+  assert.match(JSON.stringify(sent.at(-1)), /有结果/);
 });
 
 test('a success without a message ID confirms neither a task reply nor a one-time forward', async t => {
