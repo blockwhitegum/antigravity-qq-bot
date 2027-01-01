@@ -162,7 +162,7 @@ export class ControlApiServer {
             return sendJson(res, 200, { ok: true, pending: this.gateway.tasks.reviews.list() });
           }
           if (req.method === 'POST') {
-            const body = JSON.parse((await readBody(req, 512)) || '{}');
+            const body = JSON.parse((await readBody(req, url.pathname === '/api/tasks/reviews' ? 8192 : 512)) || '{}');
             if (url.pathname === '/api/tasks/probe') return sendJson(res, 200, await this.modelChecks.check(this.gateway.runtime, body));
             if (url.pathname === '/api/tasks/reviews') return sendJson(res, 200, await this.gateway.tasks.reviews.decide(body));
             if (url.pathname === '/api/mcp/app') return sendJson(res, 200, await this.gateway.tasks.appRequest(body));

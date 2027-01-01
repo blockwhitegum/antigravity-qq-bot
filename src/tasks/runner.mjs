@@ -26,7 +26,7 @@ export class TaskRunner {
     this.gateway = gateway;
     this.session = session;
     this.makeDesktop = makeDesktop;
-    this.reviews = new ReviewQueue(() => gateway.config);
+    this.reviews = new ReviewQueue(gateway);
   }
 
   start() {

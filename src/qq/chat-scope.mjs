@@ -19,6 +19,9 @@ export function allowsChatTool({
   }
   if (consolidating) return source === target && (reads.has(tool) || tool === 'memory_mutate');
   if (source === target) return true;
+  // Only the local confirmation handler can forward to a different QQ
+  // chat in the Antigravity runtime. Its recipient and text are immutable.
+  if (tool === 'qq_send' && config?.runtime?.mode === 'antigravity') return false;
 
   const toDm = target.startsWith('private:');
   const ownerDm = Boolean(config?.ownerQQ) && source === 'private:' + config.ownerQQ;

@@ -255,7 +255,8 @@ test('malformed sticker controls, MCP fallback, cross-chat hook and consolidatio
   const guard = (source, name, args) => evaluatePreToolUse({ toolCall: { name: 'call_mcp_tool',
     args: { ServerName: 'qq-agent_qq-hub', ToolName: name, Arguments: JSON.stringify(args) } } },
     { managedInfo: { managed: true, chatKey: source }, config: f.config, allowedSharedGroups: [group] }).decision;
-  assert.equal(guard(group, 'qq_send', { chat_key: dm, messages: '单独说' }), 'allow');
+  assert.equal(guard(group, 'qq_send', { chat_key: dm, messages: '单独说' }), 'deny');
+  assert.equal(guard(group, 'qq_send', { chat_key: group, messages: '一起说' }), 'allow');
   assert.equal(guard(group, 'qq_send', { chat_key: dm, messages: marker }), 'deny');
   assert.equal(guard(dm, 'memory_mutate', { chat_key: group, action: 'tag_sticker' }), 'deny');
   assert.equal(guard('consolidate:' + group, 'memory_mutate', { chat_key: group, action: 'tag_sticker' }), 'deny');

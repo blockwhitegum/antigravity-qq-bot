@@ -26,7 +26,7 @@ export function resolveChatFrame(memory, config, { chatKey, personaText = '', bo
   let bookRevision = 0;
   try { bookRevision = memory.books?.revision(chatKey) || 0; } catch { /* Optional. */ }
   const coreHash = digest([
-    'chat-flow-v2', chatKey, botSelfId, personaText, groupCore, workingNotes, [...sharedGroups].sort(), allowedDmUsers,
+    'chat-flow-v3', chatKey, botSelfId, personaText, groupCore, workingNotes, [...sharedGroups].sort(), allowedDmUsers,
     config.deny?.users,
     config.ownerQQ, config.runtime?.ownerReadOtherDms, config.runtime?.mode, config.runtime?.model,
     config.runtime?.directLlm?.model, config.runtime?.allowComputerUse, config.runtime?.computerUseAllowOwnerGroupAt,

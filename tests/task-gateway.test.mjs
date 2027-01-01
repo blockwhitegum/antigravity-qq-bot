@@ -194,3 +194,58 @@ test('real loopback MCP app adapter accepts only the current job and never falls
   assert.equal(count, 1);
   assert.equal(sent.length, 1);
 });
+
+test('only an approved exact plain text plus target goes to another listed chat, once', async t => {
+  const { g, sent, wake, prompts } = fixture(t);
+  const text = '示例材料已收到';
+  const target = 'private:' + member;
+  await wake('帮我发给 QQ ' + member + '：' + text, owner);
+  const q = g.tasks.reviews;
+  const [item] = q.list();
+  assert.deepEqual(item.draft, { target, text });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, 'send_group_msg');
+  assert.equal(prompts.length, 0);
+  const cmd = { id: item.id, decision: 'send', target, text };
+  assert.equal((await q.decide({ ...cmd, text: 'different' })).ok, false);
+  assert.equal((await q.decide({ ...cmd, target: group })).ok, false);
+  assert.equal(sent.length, 1);
+  const results = await Promise.all([q.decide(cmd), q.decide(cmd)]);
+  assert.deepEqual(results.map(r => r.ok), [true, false]);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], { action: 'send_private_msg', params: {
+    user_id: Number(member), message: [{ type: 'text', data: { text } }],
+  } });
+  assert.equal(q.list().length, 0);
+  assert.equal(g.memory.getRecentMessages(target).at(-1).content, text);
+});
+
+test('manual-only handoffs, malformed drafts, expired reviews, deny changes and lost receipts stay closed', async t => {
+  const { g, sent, wake } = fixture(t);
+  const q = g.tasks.reviews;
+  for (const content of ['帮我付款', '修改系统设置', '删除原件', '转发给某个人', '发给 QQ 100000003：测试',
+    '发给 QQ ' + member + '：**测试**', '发给 QQ ' + member + '：[表情:微笑]']) {
+    await wake(content);
+    const [item] = q.list();
+    assert.equal(item.draft, null);
+    assert.equal(q.decide({ id: item.id, decision: 'send' }).ok, false);
+    assert.equal(q.decide({ id: item.id, decision: 'takeover' }).ok, true);
+  }
+  const add = async () => {
+    await wake('发给 QQ ' + member + '：示例', owner);
+    const [item] = q.list();
+    return { id: item.id, decision: 'send', ...item.draft };
+  };
+  const expired = await add();
+  assert.equal(q.list(Date.now() + 610_000).length, 0);
+  assert.equal(q.decide(expired).ok, false);
+  const denied = await add();
+  g.config.deny.private = [member];
+  assert.equal(q.decide(denied).ok, false);
+  g.config.deny.private = [];
+  const lost = await add();
+  g.onebotHttp.call = async () => { throw Error('unconfirmed'); };
+  assert.equal((await q.decide(lost)).ok, false);
+  assert.equal((await q.decide(lost)).ok, false);
+  assert.ok(sent.every(s => s.action === 'send_group_msg'));
+});
