@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CONFIG, deepMerge } from '../src/config.mjs';
+import { DEFAULT_CONFIG, deepMerge, loadConfig, loadOrCreateControlToken, saveUserConfigPatch } from '../src/config.mjs';
 import { QqBotGateway } from '../src/gateway/index.mjs';
 import { createQqHubMcpServer } from '../src/mcp/server.mjs';
 import { clarify } from '../src/tasks/prompt.mjs';
@@ -248,4 +248,19 @@ test('manual-only handoffs, malformed drafts, expired reviews, deny changes and 
   assert.equal((await q.decide(lost)).ok, false);
   assert.equal((await q.decide(lost)).ok, false);
   assert.ok(sent.every(s => s.action === 'send_group_msg'));
+});
+
+test('saving task access and generating the local confirmation token use private files', { skip: process.platform === 'win32' }, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-config-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const filename = path.join(dir, 'test.json');
+  const initial = loadConfig(filename);
+  const cfg = saveUserConfigPatch(initial, { runtime: { tasks: { access: 'allowlist' } } });
+  assert.equal(cfg.runtime.tasks.access, 'allowlist');
+  assert.equal(cfg.runtime.tasks.maxPerHour, 24);
+  const privateConfig = { control: {}, _meta: { dataDir: dir } };
+  loadOrCreateControlToken(privateConfig);
+  saveUserConfigPatch(cfg, { runtime: { tasks: { access: 'owner' } } });
+  assert.equal(fs.statSync(filename).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.join(dir, 'control-token')).mode & 0o777, 0o600);
 });

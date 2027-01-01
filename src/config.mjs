@@ -177,11 +177,11 @@ export function readJsonSafe(filePath, fallback = null) {
   }
 }
 
-export function atomicWriteFile(filePath, content) {
+export function atomicWriteFile(filePath, content, mode = undefined) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmp, content, 'utf8');
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', flag: 'wx', mode });
     fs.renameSync(tmp, filePath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch {}
@@ -190,7 +190,7 @@ export function atomicWriteFile(filePath, content) {
 }
 
 export function atomicWriteJson(filePath, obj) {
-  atomicWriteFile(filePath, JSON.stringify(obj, null, 2) + '\n');
+  atomicWriteFile(filePath, JSON.stringify(obj, null, 2) + '\n', 0o600);
 }
 
 export function resolveConfigPath(explicitPath = null) {
@@ -319,7 +319,7 @@ export function loadOrCreateControlToken(config) {
     if (/^[A-Za-z0-9_-]{16,128}$/.test(existing)) return existing;
   } catch {}
   const token = crypto.randomBytes(24).toString('hex');
-  atomicWriteFile(tokenFile, token + '\n');
+  atomicWriteFile(tokenFile, token + '\n', 0o600);
   return token;
 }
 
