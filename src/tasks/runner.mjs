@@ -61,6 +61,24 @@ export class TaskRunner {
     return planTask(this.gateway.config, { chatKey, incoming, reasons, previous });
   }
 
+  // Split only when a task and another explicit request overlap. Leave
+  // ambient chatter and ordinary conversational bursts on the old path.
+  // The social router rechecks authorization and quota for each later wake.
+  batchSize(chatKey, batch) {
+    if (batch.length < 2 || !chatKey.startsWith('group:')) return batch.length;
+    let direct = null;
+    let task = false;
+    for (const [i, m] of batch.entries()) {
+      if (!m.wakeReason || m.addressedToPeer || !(m.atSelf || m.wakeReason === 'reply_to_bot' ||
+          m.wakeReason === 'task_command' || m.wakeReason.startsWith('name:'))) continue;
+      const next = Boolean(this.plan(chatKey, [m], [m.wakeReason]));
+      if (direct && (next || task) && (next && task || direct !== m.userId)) return i;
+      direct = m.userId;
+      task = next;
+    }
+    return batch.length;
+  }
+
   budget(now = Date.now()) {
     const max = bounded(this.gateway.config.runtime?.tasks?.maxPerHour, 24, 1, 120);
     this.starts = this.starts.filter(at => now - at < 3_600_000);

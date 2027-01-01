@@ -142,6 +142,7 @@ export class QqBotGateway {
       config: this.config,
       memoryEngine: this.memory,
       onWake: (chatKey, wakeCtx) => this._handleWake(chatKey, wakeCtx),
+      batchSize: (chatKey, batch) => this.tasks.batchSize(chatKey, batch),
       onThrottled: (chatKey, info) => {
         const msg = `[${chatKey}] 唤醒被限流 (${info.reason}${info.limit ? ` limit=${info.limit}` : ''}, reasons=${(info.reasons || []).join(',')})`;
         this.logger(msg);

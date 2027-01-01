@@ -264,3 +264,30 @@ test('saving task access and generating the local confirmation token use private
   assert.equal(fs.statSync(filename).mode & 0o777, 0o600);
   assert.equal(fs.statSync(path.join(dir, 'control-token')).mode & 0o777, 0o600);
 });
+
+test('two simultaneous group tasks survive debounce as separate quota-checked wakes', async t => {
+  const { g, prompts, sent, complete } = fixture(t);
+  const add = (userId, content, atSelf = true) => {
+    const m = { userId, content, chatKey: group, msgId: 'q-' + userId, atSelf };
+    m.seq = g.memory.ingestMessage(m).seq;
+    g.router.handleIncomingMessage(m);
+  };
+  g.runtime.waitForIdle = async () => complete('有依据的结果');
+  add(member, '@ME 查一下天文年历');
+  add('100000003', '给别人看这段话', false);
+  add(owner, '@ME 用 Carbon Low 计算坡度');
+  await g.router._flushWake(group);
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0].prompt, /坡度|别人看/);
+  assert.equal(g.router.snapshot().chats[group].bufferedCount, 1);
+  const later = Date.now() + 5000;
+  g.router.now = () => later;
+  await g.router._flushWake(group);
+  assert.equal(prompts.length, 2);
+  assert.doesNotMatch(prompts[1].prompt, /天文年历|别人看/);
+  assert.equal(g.router.snapshot().chats[group].bufferedCount, 0);
+  assert.equal(g.router.snapshot().wakesLastHour, 2);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].params.message[0].data.id, 'q-' + member);
+  assert.equal(sent[1].params.message[0].data.id, 'q-' + owner);
+});

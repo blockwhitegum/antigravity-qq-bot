@@ -10,11 +10,12 @@ import { rateWindow } from './rate-window.mjs';
 const DIRECT_QUESTION_RE = /[？?]$|(?:怎么看|觉得呢|知不知道|是不是|对不对|真的假的|怎么回事|为啥|为什么)/;
 
 export class SocialRouter {
-  constructor({ config, memoryEngine, onWake, onThrottled = null, personaProfile = null, rng = Math.random, now = Date.now }) {
+  constructor({ config, memoryEngine, onWake, onThrottled = null, batchSize = null, personaProfile = null, rng = Math.random, now = Date.now }) {
     this.config = config;
     this.memory = memoryEngine;
     this.onWake = onWake;
     this.onThrottled = onThrottled;
+    this.batchSize = batchSize;
     this.personaProfile = personaProfile;
     this.rng = rng;
     this.now = now;
@@ -435,10 +436,12 @@ export class SocialRouter {
       return;
     }
 
-    const batch = st.pendingBuffer.splice(0, st.pendingBuffer.length);
-    st.pendingReasons.clear();
-    st.firstPendingMs = 0;
-    if (reasons.length && reasons.every((r) => r === 'ambient' || r === 'peer_chatter_chimein')) {
+    const size = this.batchSize?.(chatKey, st.pendingBuffer) || st.pendingBuffer.length;
+    const batch = st.pendingBuffer.splice(0, size);
+    const actual = st.pendingBuffer.length ? [...new Set(batch.map(m => m.wakeReason).filter(Boolean))] : reasons;
+    st.pendingReasons = new Set(st.pendingBuffer.map(m => m.wakeReason).filter(Boolean));
+    st.firstPendingMs = st.pendingBuffer.length ? nowMs : 0;
+    if (actual.length && actual.every((r) => r === 'ambient' || r === 'peer_chatter_chimein')) {
       st.lastChimeInMs = nowMs;
       st.consecutivePeerMsgs = 0;
     }
@@ -449,7 +452,7 @@ export class SocialRouter {
     try {
       await this.onWake(chatKey, {
         chatKey,
-        reasons,
+        reasons: actual,
         batch,
         wakeMs: nowMs,
       });
