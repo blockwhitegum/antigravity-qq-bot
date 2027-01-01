@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Ultra-lean 5-tool MCP Server (`qq-hub`) for Antigravity QQ Bot.
-// Total schema footprint: ~650 tokens (vs ~14,000 tokens for 58 tools in legacy setups).
+// Keep all five tool schemas under 1,000 estimated tokens combined.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +14,7 @@ import { isChatAllowed, SafeOneBotHttpClient } from '../qq/onebot-http.mjs';
 import { discoverSnowLumaConnection } from '../qq/snowluma-discovery.mjs';
 import { LeanMcpServer } from './jsonrpc-stdio.mjs';
 import { parseStickerSend } from '../qq/sticker-command.mjs';
+import { MAX_QQ_FACES } from '../qq/qq-faces.mjs';
 
 export function createQqHubMcpServer({
   config = null,
@@ -129,7 +130,7 @@ export function createQqHubMcpServer({
   // 1. Unified Send Tool (plain text, burst, reply, @mention, poke, CUA shot)
   server.registerTool({
     name: 'qq_send',
-    description: 'Send text, sticker, shot or poke.',
+    description: `Text [表情:偷笑] (max ${MAX_QQ_FACES}), sticker, shot, poke`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -185,7 +186,7 @@ export function createQqHubMcpServer({
   // 2. On-Demand Deeper Context Tool (history, members, forward, image, audio, file, url)
   server.registerTool({
     name: 'qq_context',
-    description: 'Chat context, media or book search.',
+    description: 'Chat, media, book search.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -339,7 +340,7 @@ export function createQqHubMcpServer({
   // 3. Hybrid Cognitive Memory Recall Tool
   server.registerTool({
     name: 'memory_recall',
-    description: 'Recall facts, traits, logs.',
+    description: 'Facts, traits, logs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -377,7 +378,7 @@ export function createQqHubMcpServer({
   // 4. Hermes + Mem0 + Graphiti Structured Memory & Affinity Mutation Tool
   server.registerTool({
     name: 'memory_mutate',
-    description: 'Update memory or tag a sticker.',
+    description: 'Edit memory/tag sticker.',
     inputSchema: {
       type: 'object',
       properties: {

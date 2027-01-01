@@ -1,5 +1,6 @@
 // Text sanitization, surrogate-safe chunking, unfinished-utterance detection,
 // OneBot v11 segment parsing, and outbound sensitive-data leak prevention.
+import { faceMarker } from './qq-faces.mjs';
 
 export const SENSITIVE_RE = /((?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>|]+|\\\\[^\\\s"'<>|]+\\[^\s"'<>|]+|(?<![A-Za-z0-9])(?:\/home\/|\/Users\/|\/etc\/|\/var\/|\/root\/)[^\s"'<>|]*|(?:token|密码|密钥|口令|password|passwd|secret|api[_-]?key|authorization|bearer|access[_-]?key|credential)["']?(?:\s*(?:[:=：]|是|为)\s*["']?[^\s，。；、"']{3,}|\s+[A-Za-z0-9_\-./]{3,}))/i;
 
@@ -20,8 +21,9 @@ export function mdToPlain(md) {
   let s = String(md ?? '');
   s = s.replace(/```[a-zA-Z0-9_+-]*\n?([\s\S]*?)```/g, (_, body) => body.replace(/\n+$/, ''));
   s = s.replace(/`([^`\n]+)`/g, '$1');
-  s = s.replace(/!\[([^\]\n]{0,500})\]\(([^)\s]{1,2000})\)/g, (_, alt, url) => alt || url);
-  s = s.replace(/\[([^\]\n]{1,500})\]\(([^)\s]{1,2000})\)/g, '$1 ($2)');
+  // A face followed by a parenthetical aside is still a QQ marker.
+  s = s.replace(/!\[(?!\s*(?:表情|CQ)\s*[:：])([^\]\n]{0,500})\]\(([^)\s]{1,2000})\)/gi, (_, alt, url) => alt || url);
+  s = s.replace(/\[(?!\s*(?:表情|CQ)\s*[:：])([^\]\n]{1,500})\]\(([^)\s]{1,2000})\)/gi, '$1 ($2)');
   s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '$1');
   s = s.replace(/\*\*([^*]+)\*\*/g, '$1');
   s = s.replace(/\*(?!\s)([^*\n]*?[^\s*])\*/g, '$1');
@@ -145,7 +147,7 @@ export function parseOneBotMessage(event, selfId = '') {
         parts.push(data.summary ? `[图片:${data.summary}]` : '[图片]');
       } else if (type === 'face') {
         media.push({ type: 'face', id: data.id });
-        parts.push(`[表情:${data.id ?? ''}]`);
+        parts.push(faceMarker(data.id));
       } else if (type === 'forward') {
         const fid = String(data.id ?? '');
         if (fid) forwardIds.push(fid);
@@ -197,7 +199,10 @@ export function parseOneBotMessage(event, selfId = '') {
       .replace(/\[CQ:reply,[^\]]*\]/g, '')
       .replace(/\[CQ:at,qq=([^\],]+)(?:,[^\]]*)?\]/g, (_, q) => (q === selfStr ? '@ME ' : `@u${q} `))
       .replace(/\[CQ:image,[^\]]*\]/g, '[图片]')
-      .replace(/\[CQ:face,id=([^\],]+)[^\]]*\]/g, '[表情:$1]')
+      .replace(/\[CQ:face,id=([^\],]+)[^\]]*\]/g, (_, id) => {
+        media.push({ type: 'face', id });
+        return faceMarker(id);
+      })
       .replace(/\[CQ:forward,id=([^\],]+)[^\]]*\]/g, (_, id) => {
         forwardIds.push(id);
         return `[转发消息 id=${id}]`;

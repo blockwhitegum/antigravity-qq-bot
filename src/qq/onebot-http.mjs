@@ -1,6 +1,7 @@
 import { auditOutboundText, mdToPlain, splitForQQ } from './text-utils.mjs';
 import { rateWindow } from './rate-window.mjs';
 import { containsSticker } from './sticker-command.mjs';
+import { faceBubble, MAX_QQ_FACES, parseFaceMarkers } from './qq-faces.mjs';
 
 export function parseChatKey(chatKey) {
   const m = /^(group|private):(\d+)$/.exec(String(chatKey ?? '').trim());
@@ -172,7 +173,7 @@ export class SafeOneBotHttpClient {
    * - Enforces rate limits
    * - Strips Markdown -> QQ plain text
    * - Audits outbound text against known secrets & local paths
-   * - Splits long lines without breaking UTF-16 emoji surrogate pairs
+   * - Splits long lines without breaking UTF-16 pairs or native QQ faces
    * - Supports optional quote-reply and @mention on first bubble
    */
   async sendMessages({
@@ -192,17 +193,40 @@ export class SafeOneBotHttpClient {
 
     const rawList = messages == null ? [] : (Array.isArray(messages) ? messages : [messages]);
     const cleanBubbles = [];
+    const secrets = [...this.knownSecrets];
+    const visibleTexts = [];
+    let remaining = MAX_QQ_FACES;
     for (const item of rawList) {
+      if (item != null && typeof item !== 'string') return { ok: false, error: 'Use text bubbles in messages.' };
       const plain = mdToPlain(String(item ?? ''));
       if (!plain) continue;
       if (containsSticker(plain)) return { ok: false, error: 'Invalid sticker reference.' };
-      const audit = auditOutboundText(plain, [...this.knownSecrets]);
-      if (!audit.ok) {
-        return { ok: false, error: audit.reason, blockedBySecurity: true };
+      const plan = parseFaceMarkers(plain, remaining);
+      if (plan.error) return { ok: false, error: plan.error };
+      if (isSticker && plan.faces.length) return { ok: false, error: 'Choose either QQ faces or a sticker.' };
+      remaining -= plan.faces.length;
+      const fragments = [];
+      let start = 0;
+      for (const chunk of splitForQQ(plan.text, 3800)) {
+        const bubble = faceBubble(chunk, plan.faces, start);
+        cleanBubbles.push(bubble);
+        if (plan.faces.length) {
+          for (const seg of bubble.segments) if (seg.type === 'text') fragments.push(seg.data.text);
+        }
+        start += chunk.length;
       }
-      for (const chunk of splitForQQ(plain, 3800)) {
-        cleanBubbles.push(chunk);
+      // Keep the original audit and also check each text segment, the
+      // face-free message, and text divided across separate bubbles.
+      const visible = plan.faces.length ? fragments.join('') : plain;
+      visibleTexts.push(visible);
+      for (const text of plan.faces.length ? [plain, ...fragments, visible] : [plain]) {
+        const audit = auditOutboundText(text, secrets);
+        if (!audit.ok) return { ok: false, error: audit.reason, blockedBySecurity: true };
       }
+    }
+    if (remaining < MAX_QQ_FACES && visibleTexts.length > 1) {
+      const audit = auditOutboundText(visibleTexts.join(''), secrets);
+      if (!audit.ok) return { ok: false, error: audit.reason, blockedBySecurity: true };
     }
 
     const cleanImagePath = imagePath ? String(imagePath).trim() : '';
@@ -221,7 +245,7 @@ export class SafeOneBotHttpClient {
       }
 
       if (i > 0 && this.paceMs > 0) {
-        const delay = Math.min(1400, Math.max(300, Math.round(this.paceMs + cleanBubbles[i].length * 18)));
+        const delay = Math.min(1400, Math.max(300, Math.round(this.paceMs + cleanBubbles[i].content.length * 18)));
         await new Promise((r) => setTimeout(r, delay));
       }
 
@@ -233,7 +257,7 @@ export class SafeOneBotHttpClient {
         segments.push({ type: 'at', data: { qq: String(atUserId).trim() } });
         segments.push({ type: 'text', data: { text: ' ' } });
       }
-      segments.push({ type: 'text', data: { text: cleanBubbles[i] } });
+      segments.push(...cleanBubbles[i].segments);
 
       const payload = parsed.kind === 'group'
         ? { group_id: Number(parsed.id), message: segments }
@@ -253,7 +277,7 @@ export class SafeOneBotHttpClient {
       }
       this.sendTimestamps.push(Date.now());
       sentIds.push(data?.message_id != null ? String(data.message_id) : null);
-      sentTexts.push(cleanBubbles[i]);
+      sentTexts.push(cleanBubbles[i].content);
     }
 
     let sentImage = false;
