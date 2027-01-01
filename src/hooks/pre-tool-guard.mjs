@@ -12,6 +12,7 @@ import { allowsChatTool } from '../qq/chat-scope.mjs';
 import { isChatAllowed } from '../qq/onebot-http.mjs';
 import { loadConfig } from '../config.mjs';
 import { openMemoryDatabaseReadOnly } from '../memory/schema.mjs';
+import { taskToolDecision } from '../tasks/session-guard.mjs';
 
 const ALLOWED_QQ_TOOLS = new Set([
   'qq_send',
@@ -260,12 +261,25 @@ export function evaluatePreToolUse(
     computerUseAllowOwnerGroupAt = true,
     ownerQQ = '',
     cuaGrant = null,
+    taskGrant = null,
     allowedSharedGroups = null,
     dataDir = '',
     nowMs = Date.now(),
   } = {}
 ) {
-  const lastInput = String(payload?.lastUserInput ?? '');
+  const lastInput = String(payload?.lastUserInput ?? '').trimStart().replace(/^<USER_REQUEST>\s*/, '');
+  if (String(managedInfo.chatKey || '').startsWith('task:') || lastInput.startsWith('[QQ_TASK]')) {
+    const rawName = String(payload?.toolCall?.name ?? '');
+    const args = parseArgs(payload?.toolCall?.args);
+    const parsed = extractBareToolName(rawName, args);
+    const nested = rawName === 'call_mcp_tool' ? parseArgs(args?.Arguments ?? args?.arguments) : args;
+    const decode = obj => obj && Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, unwrapStringArg(v)]));
+    return taskToolDecision({
+      config, conversationId: payload.conversationId, managedInfo, grant: taskGrant, nowMs,
+      rawName, tool: parsed.tool, isHub: parsed.isMcp && ALLOWED_MCP_SERVERS.has(parsed.server),
+      args: decode(args), nested: decode(nested),
+    });
+  }
   if (!managedInfo.managed && lastInput.startsWith('[QQ_TASK_CHECK ')) {
     if (allowWebSearch && lastInput.startsWith('[QQ_TASK_CHECK search]') &&
         payload?.toolCall?.name === 'search_web') return { decision: 'allow' };
@@ -317,6 +331,9 @@ export function evaluatePreToolUse(
       const actual = nested ? parseArgs(args.Arguments ?? args.arguments ?? {}) : args;
       if (!actual) return { decision: 'deny', reason: 'Malformed MCP arguments.' };
       const target = unwrapStringArg(actual.chat_key ?? args.chat_key);
+      if (parsed.tool === 'qq_context' && unwrapStringArg(actual.action) === 'app') {
+        return { decision: 'deny', reason: 'Application tools require a standalone task.' };
+      }
       if (parsed.tool === 'qq_send' && actual.image_shot && !canUseCua) {
         return { decision: 'deny', reason: 'A desktop screenshot requires an active Owner authorization.' };
       }
@@ -410,6 +427,14 @@ export function loadGuardDbStateReadOnly(
       }
     }
 
+    if (managedInfo.chatKey?.startsWith('task:')) {
+      let taskGrant = null;
+      try {
+        const grant = db.prepare('SELECT value FROM meta WHERE key=?').get('task:' + convId);
+        if (grant) taskGrant = JSON.parse(grant.value);
+      } catch {}
+      return { ...empty, managedInfo, taskGrant };
+    }
     const lastInput = String(lastUserInput ?? '');
     const isConsolidation =
       (managedInfo.managed && String(managedInfo.chatKey || '').startsWith('consolidate:')) ||
@@ -499,6 +524,7 @@ async function runCli() {
   let computerUseAllowOwnerGroupAt = true;
   let ownerQQ = '';
   let cuaGrant = null;
+  let taskGrant = null;
   let allowedSharedGroups = null;
   let dataDir = '';
   let cfg = null;
@@ -518,6 +544,7 @@ async function runCli() {
     });
     managedInfo = dbState.managedInfo;
     cuaGrant = dbState.cuaGrant;
+    taskGrant = dbState.taskGrant;
     allowedSharedGroups = dbState.allowedSharedGroups;
   } catch {
     // Fallback to prompt marker detection in evaluatePreToolUse
@@ -532,6 +559,7 @@ async function runCli() {
     computerUseAllowOwnerGroupAt,
     ownerQQ,
     cuaGrant,
+    taskGrant,
     allowedSharedGroups,
     dataDir,
   });
